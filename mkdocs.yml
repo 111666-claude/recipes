@@ -51,6 +51,7 @@ nav:
       - Import/Export: features/import_export.md
       - Telegram bot: features/telegram_bot.md
       - AI: features/ai.md
+      - Search Synonyms: features/search_synonyms.md
   - System:
       - Configuration: system/configuration.md
       - Updating: system/updating.md

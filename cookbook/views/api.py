@@ -79,6 +79,7 @@ from cookbook.helper.permission_helper import (CustomIsAdmin, CustomIsOwner, Cus
                                                CustomIsSpaceOwner, CustomIsUser, CustomIsGuest,
                                                CustomRecipePermission, CustomTokenHasReadWriteScope,
                                                CustomTokenHasScope, CustomUserPermission, IsReadOnlyDRF,
+                                               CustomSynonymPermission,
                                                above_space_limit,
                                                has_group_permission, is_space_owner,
                                                switch_user_active_space, CustomAiProviderPermission, IsCreateDRF, CustomIsOwnerDestroyOnly, CustomIsHousehold,
@@ -93,7 +94,7 @@ from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, Coo
                              ShoppingListRecipe, Space, Step, Storage, Supermarket, SupermarketCategory,
                              SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, RecipeImport, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
-                             InventoryLocation, InventoryEntry, InventoryLog, Household
+                             InventoryLocation, InventoryEntry, InventoryLog, Household, SearchSynonym
                              )
 from cookbook.provider.dropbox import Dropbox
 from cookbook.provider.local import Local
@@ -121,7 +122,8 @@ from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, Au
                                  AiImportSerializer, ImportOpenDataSerializer, ImportOpenDataMetaDataSerializer, ImportOpenDataResponseSerializer, ExportRequestSerializer,
                                  RecipeImportSerializer, ConnectorConfigSerializer, SearchPreferenceSerializer, SearchFieldsSerializer, RecipeBatchUpdateSerializer,
                                  AiProviderSerializer, AiLogSerializer, FoodBatchUpdateSerializer, GenericModelReferenceSerializer, ShoppingListSerializer,
-                                 IngredientParserRequestSerializer, IngredientParserResponseSerializer, HouseholdSerializer, UserSpaceBatchUpdateSerializer
+                                 IngredientParserRequestSerializer, IngredientParserResponseSerializer, HouseholdSerializer, UserSpaceBatchUpdateSerializer,
+                                 SearchSynonymSerializer
                                  )
 from cookbook.version_info import TANDOOR_VERSION
 from cookbook.views.import_export import get_integration
@@ -818,6 +820,29 @@ class SearchPreferenceViewSet(LoggingMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         with scopes_disabled():  # need to disable scopes as search preferences are not scoped
             return self.queryset.filter(user=self.request.user)
+
+
+class SearchSynonymViewSet(LoggingMixin, viewsets.ModelViewSet):
+    """Space-scoped ingredient/keyword synonym library for recipe search.
+
+    Reads are available to every member of the active space; writes are limited
+    to space admins/owners (see :class:`CustomSynonymPermission`).  The queryset
+    is always restricted to ``request.space`` and object permissions re-check the
+    space, so other spaces can neither list nor mutate this library.  Cycle and
+    duplicate-name violations are reported as 400 by the serializer/service.
+    """
+
+    queryset = SearchSynonym.objects
+    serializer_class = SearchSynonymSerializer
+    permission_classes = [CustomSynonymPermission & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+
+    def get_queryset(self):
+        return (
+            self.queryset.filter(space=self.request.space)
+            .select_related('canonical_food', 'canonical_keyword', 'created_by')
+            .order_by('synonym_type', 'alias', 'id')
+        )
 
 
 class AiProviderViewSet(LoggingMixin, viewsets.ModelViewSet, DeleteRelationMixing):

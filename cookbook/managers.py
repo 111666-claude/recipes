@@ -4,7 +4,7 @@ from datetime import timedelta
 from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector, TrigramSimilarity
 from django.db import models
 from django.db.models import Avg, Case, Count, F, Max, OuterRef, Q, Subquery, Value, When
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 
 DICTIONARY = {
@@ -36,6 +36,13 @@ class TextSearchConfig:
     trigram_threshold: float = 0.1
     use_postgres: bool = False
     search_query: SearchQuery | None = None
+    # All query variants to match (original query first, then synonym expansions).
+    # For a plain search this is exactly ``(string,)`` so behaviour is unchanged.
+    terms: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not self.terms:
+            object.__setattr__(self, 'terms', (self.string,) if self.string else ())
 
 
 class RecipeQuerySet(models.QuerySet):
@@ -258,24 +265,32 @@ class RecipeQuerySet(models.QuerySet):
         if not config or not config.string:
             return self
 
-        filters = (
-            [Q(**{f'{f}__icontains': config.string}) for f in config.icontains_fields]
-            + [Q(**{f'{f}__istartswith': config.string}) for f in config.istartswith_fields]
-        )
+        # Query variants: the original query plus space-scoped synonym expansions.
+        # Variants are OR-ed together; each goes through the exact same field
+        # lookups / rank weights as a direct query, so the title(A) /
+        # instruction(B) / description(C) / ingredient & keyword(D) weight order
+        # is preserved.
+        terms = self._normalized_terms(config)
+
+        filters = []
+        for term in terms:
+            filters += [Q(**{f'{f}__icontains': term}) for f in config.icontains_fields]
+            filters += [Q(**{f'{f}__istartswith': term}) for f in config.istartswith_fields]
         search_rank = None
         fuzzy_match = None
 
         if config.use_postgres:
             ft_filters, search_rank = self._build_fulltext_filters(config)
-            tg_filters, fuzzy_match = self._build_trigram_filters(config)
+            tg_filters, fuzzy_match = self._build_trigram_filters(config, terms)
             filters += ft_filters + tg_filters
 
         if not filters:
             from cookbook.models import SearchFields
             query_filter = Q()
             for f in SearchFields.objects.all().values_list('field', flat=True):
-                lookup = f'{f}__unaccent__iexact' if f in config.unaccent_fields else f'{f}__iexact'
-                query_filter |= Q(**{lookup: config.string})
+                for term in terms:
+                    lookup = f'{f}__unaccent__iexact' if f in config.unaccent_fields else f'{f}__iexact'
+                    query_filter |= Q(**{lookup: term})
             return self.filter(query_filter)
 
         query_filter = Q()
@@ -301,6 +316,22 @@ class RecipeQuerySet(models.QuerySet):
             qs = qs.annotate(score=F('similarity'))
 
         return qs
+
+    @staticmethod
+    def _normalized_terms(config):
+        """Deduplicates ``config.terms`` case-insensitively, keeping order."""
+        raw_terms = tuple(config.terms) if config.terms else (config.string,)
+        terms = []
+        seen = set()
+        for term in raw_terms:
+            if term is None:
+                continue
+            key = str(term).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            terms.append(term)
+        return terms or [config.string]
 
     def _build_fulltext_filters(self, config):
         if not config.fulltext_fields:
@@ -353,13 +384,27 @@ class RecipeQuerySet(models.QuerySet):
 
         return filters, search_rank
 
-    def _build_trigram_filters(self, config):
+    def _build_trigram_filters(self, config, terms=None):
         if not config.trigram_fields:
             return [], None
 
-        trigram = None
-        for f in config.trigram_fields:
-            trigram = TrigramSimilarity(f, config.string) if trigram is None else trigram + TrigramSimilarity(f, config.string)
+        if terms is None:
+            terms = self._normalized_terms(config)
+
+        # One field-similarity expression per query variant; a recipe's fuzzy
+        # score is the best similarity across all variants (synonym matches
+        # must not be penalized or double-counted).
+        term_expressions = []
+        for term in terms:
+            trigram = None
+            for f in config.trigram_fields:
+                trigram = TrigramSimilarity(f, term) if trigram is None else trigram + TrigramSimilarity(f, term)
+            if trigram is not None:
+                term_expressions.append(trigram)
+
+        if not term_expressions:
+            return [], None
+        trigram = term_expressions[0] if len(term_expressions) == 1 else Greatest(*term_expressions)
 
         from cookbook.models import Recipe
         fuzzy_match = (

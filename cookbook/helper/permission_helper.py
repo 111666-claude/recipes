@@ -366,6 +366,45 @@ class CustomIsAdmin(permissions.BasePermission):
         return has_group_permission(request, ['admin'])
 
 
+class CustomSynonymPermission(permissions.BasePermission):
+    """
+    Space-scoped permission for the search synonym library.
+
+    * read access (list/retrieve) is granted to every member of the active space
+      (guest/user/admin) — synonym expansion is part of search for all members;
+    * write access (create/update/delete) is restricted to space admins (or the
+      space owner, who normally holds the admin group anyway);
+    * object access additionally requires the object to belong to the active
+      request space, so a user can never read or mutate another space's library
+      even by guessing a primary key.
+    """
+    message = _('Only space administrators can maintain search synonyms.')
+
+    @staticmethod
+    def _is_space_admin(request):
+        if request.user.is_superuser:
+            return True
+        if has_group_permission(request, ['admin']):
+            return True
+        space = getattr(request, 'space', None)
+        return bool(space is not None and space.created_by_id == request.user.id)
+
+    def has_permission(self, request, view):
+        if not request.user.is_authenticated:
+            return False
+        if request.method in SAFE_METHODS:
+            return has_group_permission(request, ['guest'])
+        return self._is_space_admin(request)
+
+    def has_object_permission(self, request, view, obj):
+        space = getattr(request, 'space', None)
+        if space is None or getattr(obj, 'space_id', None) != space.id:
+            return False
+        if request.method in SAFE_METHODS:
+            return has_group_permission(request, ['guest'])
+        return self._is_space_admin(request)
+
+
 class CustomIsShare(permissions.BasePermission):
     """
     Custom permission class for django rest framework views

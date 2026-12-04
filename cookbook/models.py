@@ -1639,6 +1639,91 @@ class SearchPreference(models.Model, PermissionModelMixin):
     trigram_threshold = models.DecimalField(default=0.2, decimal_places=2, max_digits=3)
 
 
+class SearchSynonym(models.Model, PermissionModelMixin):
+    """
+    Space-scoped synonym mapping used by recipe search.
+
+    A row is a directed mapping from an alternative name (``alias``), e.g.
+    ``鸡心豆``, to the canonical name of a real :class:`Food` (ingredient) or
+    :class:`Keyword` in the same space, e.g. ``鹰嘴豆``. Recipe search expands
+    the query to the whole connected synonym component, so either naming finds
+    the same recipes while the original field weights and ordering are kept.
+
+    Maintenance rules (enforced by ``cookbook.helper.synonym_service`` and
+    :meth:`clean`):
+
+    * aliases are unique (case-insensitive) within a space — duplicate/conflicting
+      names are rejected instead of producing ambiguous expansion;
+    * directed mappings must not contain a cycle (including self loops), as
+      cyclic chains would make query expansion non-terminating;
+    * the canonical target must be a Food/Keyword of the same space and match
+      ``synonym_type``.
+
+    The canonical target is a foreign key so renaming the Food/Keyword is
+    reflected immediately (the search graph reads the current name) and deleting
+    it removes the mapping via cascade.
+    """
+
+    FOOD = 'food'
+    KEYWORD = 'keyword'
+    SYNONYM_TYPES = (
+        (FOOD, _('Ingredient (Food)')),
+        (KEYWORD, _('Keyword')),
+    )
+
+    space = models.ForeignKey(Space, on_delete=models.CASCADE, related_name='search_synonyms')
+    synonym_type = models.CharField(max_length=16, choices=SYNONYM_TYPES, default=FOOD)
+    alias = models.CharField(max_length=128, validators=[MinLengthValidator(1)])
+
+    canonical_food = models.ForeignKey(
+        Food, on_delete=models.CASCADE, null=True, blank=True, related_name='search_synonyms')
+    canonical_keyword = models.ForeignKey(
+        Keyword, on_delete=models.CASCADE, null=True, blank=True, related_name='search_synonyms')
+
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='search_synonyms_created')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ScopedManager(space='space')
+
+    class Meta:
+        ordering = ('synonym_type', 'alias')
+        constraints = [
+            models.UniqueConstraint(fields=['space', 'alias'], name='ssyn_alias_unique_per_space'),
+            models.CheckConstraint(
+                condition=(
+                    Q(synonym_type='food', canonical_food__isnull=False, canonical_keyword__isnull=True)
+                    | Q(synonym_type='keyword', canonical_keyword__isnull=False, canonical_food__isnull=True)
+                ),
+                name='ssyn_canonical_target_matches_type',
+            ),
+        ]
+        indexes = [
+            Index(fields=['space', 'alias']),
+            Index(fields=['space', 'synonym_type']),
+        ]
+
+    def __str__(self):
+        return f'{self.alias} -> {self.canonical_display or self.synonym_type}'
+
+    @property
+    def canonical(self):
+        """The referenced canonical Food or Keyword, depending on ``synonym_type``."""
+        if self.synonym_type == self.KEYWORD:
+            return self.canonical_keyword
+        return self.canonical_food
+
+    @property
+    def canonical_display(self) -> str:
+        target = self.canonical
+        return target.name if target is not None else ''
+
+    def clean(self):
+        # Imported lazily to avoid an import cycle between models and helper.
+        from cookbook.helper.synonym_service import validate_synonym
+        validate_synonym(self)
+
+
 class UserFile(ExportModelOperationsMixin('user_files'), models.Model, PermissionModelMixin):
     name = models.CharField(max_length=128)
     file = models.FileField(upload_to='files/')

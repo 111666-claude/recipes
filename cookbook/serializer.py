@@ -42,7 +42,7 @@ from cookbook.models import (Automation, BookmarkletImport, Comment, CookLog, Cu
                              Step, Storage, Supermarket, SupermarketCategory,
                              SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, ConnectorConfig, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
-                             InventoryLocation, InventoryEntry, InventoryLog, Household)
+                             InventoryLocation, InventoryEntry, InventoryLog, Household, SearchSynonym)
 from cookbook.templatetags.custom_tags import markdown
 from recipes.settings import AWS_ENABLED, MEDIA_URL, EMAIL_HOST
 
@@ -790,6 +790,106 @@ class SearchPreferenceSerializer(WritableNestedModelSerializer):
         model = SearchPreference
         fields = ('user', 'search', 'lookup', 'unaccent', 'icontains', 'istartswith', 'trigram', 'fulltext', 'trigram_threshold')
         read_only_fields = ('user',)
+
+
+class SearchSynonymSerializer(serializers.ModelSerializer):
+    """Space-scoped ingredient/keyword synonym maintenance serializer.
+
+    The client posts ``synonym_type`` (``food``/``keyword``), the alternative
+    ``alias`` and the ``canonical`` primary key of the real Food/Keyword in the
+    same space.  Cycle and duplicate-name rules are enforced by
+    :func:`cookbook.helper.synonym_service.validate_synonym` and reported as
+    400 validation errors with a stable ``code``.
+    """
+
+    canonical = IntegerField(write_only=True, required=False, help_text=_('ID of the canonical Food (ingredient) or Keyword.'))
+    canonical_id = IntegerField(source='canonical.pk', read_only=True)
+    canonical_name = serializers.CharField(source='canonical_display', read_only=True)
+    space = IntegerField(source='space_id', read_only=True)
+    created_by_username = serializers.CharField(source='created_by.username', read_only=True, allow_null=True)
+
+    def _resolve_canonical(self, synonym_type, canonical_id):
+        space = self.context['request'].space
+        model = Keyword if synonym_type == SearchSynonym.KEYWORD else Food
+        canonical = model.objects.filter(pk=canonical_id, space=space).first()
+        if canonical is None:
+            kind = 'keyword' if synonym_type == SearchSynonym.KEYWORD else 'ingredient (food)'
+            raise ValidationError({
+                'canonical': _('The canonical %(kind)s with id %(pk)s does not exist in this space.') % {'kind': kind, 'pk': canonical_id},
+                'code': 'synonym_canonical_not_found',
+            })
+        return canonical
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        space = getattr(request, 'space', None) if request else None
+        if space is None:
+            raise ValidationError({'detail': _('A space context is required.'), 'code': 'synonym_no_space'})
+
+        synonym_type = attrs.get('synonym_type', getattr(self.instance, 'synonym_type', SearchSynonym.FOOD))
+        if synonym_type not in (SearchSynonym.FOOD, SearchSynonym.KEYWORD):
+            raise ValidationError({'synonym_type': _('Must be "food" or "keyword".'), 'code': 'synonym_type_invalid'})
+
+        alias = (attrs.get('alias', getattr(self.instance, 'alias', '')) or '').strip()
+        if not alias:
+            raise ValidationError({'alias': _('The alias must not be empty.'), 'code': 'synonym_alias_empty'})
+        attrs['alias'] = alias
+
+        canonical_id = attrs.pop('canonical', None)
+        if canonical_id is None and self.instance is not None:
+            canonical = self.instance.canonical
+        elif canonical_id is not None:
+            canonical = self._resolve_canonical(synonym_type, canonical_id)
+        else:
+            raise ValidationError({'canonical': _('The canonical Food or Keyword id is required.'), 'code': 'synonym_canonical_required'})
+
+        # Cycle / duplicate-name rules are enforced by the synonym service (and
+        # SearchSynonym.clean) at persistence time and translated to 400 there.
+        attrs['_canonical'] = canonical
+        attrs['_synonym_type'] = synonym_type
+        return attrs
+
+    @staticmethod
+    def _raise_synonym_error(exc):
+        code = getattr(exc, 'code', 'synonym_invalid')
+        message = getattr(exc, 'message', str(exc))
+        raise ValidationError({'detail': message, 'code': code}) from exc
+
+    def create(self, validated_data):
+        from cookbook.helper.synonym_service import SynonymValidationError, create_synonym
+        request = self.context['request']
+        try:
+            return create_synonym(
+                space=request.space,
+                alias=validated_data['alias'],
+                synonym_type=validated_data['_synonym_type'],
+                canonical=validated_data['_canonical'],
+                created_by=getattr(request, 'user', None) if request.user.is_authenticated else None,
+            )
+        except SynonymValidationError as exc:
+            self._raise_synonym_error(exc)
+
+    def update(self, instance, validated_data):
+        from cookbook.helper.synonym_service import SynonymValidationError, update_synonym
+        try:
+            return update_synonym(
+                instance,
+                alias=validated_data.get('alias'),
+                synonym_type=validated_data.get('_synonym_type'),
+                canonical=validated_data['_canonical'],
+                has_canonical=True,
+            )
+        except SynonymValidationError as exc:
+            self._raise_synonym_error(exc)
+
+    class Meta:
+        model = SearchSynonym
+        fields = (
+            'id', 'space', 'synonym_type', 'alias', 'canonical', 'canonical_id', 'canonical_name',
+            'created_by', 'created_by_username', 'created_at', 'updated_at',
+        )
+        read_only_fields = ('id', 'space', 'canonical_id', 'canonical_name', 'created_by', 'created_by_username',
+                            'created_at', 'updated_at')
 
 
 class ConnectorConfigSerializer(SpacedModelSerializer):

@@ -14,7 +14,7 @@ from cookbook.managers import DICTIONARY
 
 from .models import (BookmarkletImport, Comment, CookLog, CustomFilter, Food, ImportLog, Ingredient, InviteLink,
                      Keyword, MealPlan, MealType, NutritionInformation, Property, PropertyType,
-                     Recipe, RecipeBook, RecipeBookEntry, RecipeImport, SearchPreference, ShareLink,
+                     Recipe, RecipeBook, RecipeBookEntry, RecipeImport, SearchPreference, SearchSynonym, ShareLink,
                      ShoppingListEntry, ShoppingListRecipe, Space, Step, Storage,
                      Supermarket, SupermarketCategory, SupermarketCategoryRelation, Sync, SyncLog,
                      TelegramBot, Unit, UnitConversion, UserFile, UserPreference, UserSpace,
@@ -91,6 +91,20 @@ class SearchPreferenceAdmin(admin.ModelAdmin):
 
 
 admin.site.register(SearchPreference, SearchPreferenceAdmin)
+
+
+class SearchSynonymAdmin(admin.ModelAdmin):
+    list_display = ('alias', 'synonym_type', 'canonical_display', 'space', 'created_by', 'updated_at')
+    list_filter = ('synonym_type', 'space')
+    search_fields = ('alias', 'canonical_food__name', 'canonical_keyword__name', 'space__name')
+    raw_id_fields = ('canonical_food', 'canonical_keyword', 'created_by')
+    ordering = ('space', 'synonym_type', 'alias')
+
+    def canonical_display(self, obj):
+        return obj.canonical_display
+
+
+admin.site.register(SearchSynonym, SearchSynonymAdmin)
 
 
 class AiProviderAdmin(admin.ModelAdmin):

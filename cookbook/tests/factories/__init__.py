@@ -195,6 +195,22 @@ class KeywordFactory(factory.django.DjangoModelFactory):
 
 
 @register
+class SearchSynonymFactory(factory.django.DjangoModelFactory):
+    """Space-scoped search synonym mapping (alias -> canonical Food/Keyword)."""
+
+    synonym_type = 'food'
+    alias = factory.LazyAttribute(lambda x: f'alias_{faker.uuid4()[:8]}')
+    space = factory.SubFactory(SpaceFactory)
+    canonical_food = factory.SubFactory(
+        FoodFactory, space=factory.SelfAttribute('..space'),
+        name=factory.LazyAttribute(lambda x: f'canonical_food_{faker.uuid4()[:8]}'))
+    canonical_keyword = None
+
+    class Meta:
+        model = 'cookbook.SearchSynonym'
+
+
+@register
 class IngredientFactory(factory.django.DjangoModelFactory):
     """Ingredient factory."""
     food = factory.SubFactory(

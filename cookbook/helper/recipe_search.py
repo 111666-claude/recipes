@@ -9,6 +9,7 @@ from django.utils import translation
 
 from cookbook.helper.HelperFunctions import str2bool
 from cookbook.helper.permission_helper import get_household_user_ids
+from cookbook.helper.synonym_service import expand_query
 from cookbook.managers import DICTIONARY, TextSearchConfig
 from cookbook.models import CustomFilter, SearchPreference
 from recipes import settings
@@ -177,7 +178,7 @@ def _load_search_prefs(user):
     return SearchPreference()
 
 
-def _build_text_search_config(string, prefs):
+def _build_text_search_config(string, prefs, terms=None):
     if not string:
         return None
 
@@ -187,6 +188,21 @@ def _build_text_search_config(string, prefs):
 
     def with_unaccent(fields):
         return tuple(f'{x}__unaccent' if x in unaccent else x for x in fields)
+
+    # Query variants: the original query is always the first term and drives the
+    # primary SearchQuery exactly as before; further terms are synonym expansions.
+    term_tuple = tuple(terms) if terms else (string,)
+    # Drop case-insensitive duplicates while preserving the original first term.
+    deduped_terms = []
+    seen_term_keys = set()
+    for term in term_tuple:
+        key = str(term).strip().lower()
+        if not key or key in seen_term_keys:
+            continue
+        seen_term_keys.add(key)
+        deduped_terms.append(term)
+    if not deduped_terms:
+        deduped_terms = [string]
 
     # Common fields (all backends)
     icontains = with_unaccent(prefs.icontains.values_list('field', flat=True))
@@ -198,7 +214,16 @@ def _build_text_search_config(string, prefs):
     search_query = None
     if use_postgres:
         language = DICTIONARY.get(translation.get_language(), 'simple')
+        # Primary query is built from the raw user string with the configured
+        # search type so direct-search ranking/behavior is unchanged.
         search_query = SearchQuery(string, search_type=search_type, config=language)
+        # Synonym variants are OR-combined into the same tsquery.  Rank and the
+        # @@ filter then apply the identical field weights to every variant, so
+        # title(A)/instruction(B)/description(C)/ingredient&keyword(D) ordering
+        # is preserved for alias matches as well.
+        for extra_term in deduped_terms[1:]:
+            extra_query = SearchQuery(extra_term, search_type=search_type, config=language)
+            search_query = search_query | extra_query
         fulltext_fields = tuple(prefs.fulltext.values_list('field', flat=True))
         # websearch/raw modes don't support trigram
         if search_type not in ('websearch', 'raw'):
@@ -215,6 +240,7 @@ def _build_text_search_config(string, prefs):
         trigram_threshold=prefs.trigram_threshold,
         use_postgres=use_postgres,
         search_query=search_query,
+        terms=tuple(deduped_terms),
     )
 
 
@@ -226,7 +252,29 @@ class RecipeSearch:
         resolved = _resolve_params(request, params)
         self._prefs = _load_search_prefs(request.user)
         self._params = SearchParams.from_params(resolved)
-        self._text_config = _build_text_search_config(self._params.query, self._prefs)
+        self._synonym_terms = self._resolve_synonym_terms()
+        self._text_config = _build_text_search_config(self._params.query, self._prefs, terms=self._synonym_terms)
+
+    def _resolve_synonym_terms(self):
+        """Returns query variants (original first) expanded via the request space's synonym library.
+
+        Synonym resolution is strictly scoped to ``request.space``; a space can
+        never influence another space's search expansion.  Requests without a
+        space context (e.g. share-link internals) get no expansion.
+        """
+        query = self._params.query
+        if not query:
+            return None
+        space = getattr(self._request, 'space', None)
+        space_id = getattr(space, 'id', None)
+        if not space_id:
+            return [query]
+        try:
+            return expand_query(space_id, query)
+        except Exception:
+            # Synonym expansion must never break recipe search; fall back to the
+            # unexpanded query if the graph/cache layer encounters an error.
+            return [query]
 
     def get_queryset(self, queryset):
         params = self._params
@@ -299,7 +347,14 @@ class RecipeSearch:
         # Text search
         qs = qs.by_text(self._text_config)
 
-        return qs.distinct().order_by(*_finalize_ordering(orderby))
+        ordering = _finalize_ordering(orderby)
+        # Deterministic final tie-breaker: whenever the requested sort keys tie
+        # (equal relevance score and/or equal name), order by primary key so
+        # paginated result pages are stable and never duplicate or skip rows.
+        # This only affects fully tied rows; the established score/name order
+        # (title/ingredient/full-text weight ranking) is unchanged.
+        ordering.append(F('id').asc())
+        return qs.distinct().order_by(*ordering)
 
     def _build_sort_order(self):
         params = self._params

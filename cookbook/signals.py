@@ -10,9 +10,10 @@ from django.utils import translation
 from django_scopes import scopes_disabled
 
 from cookbook.helper.cache_helper import CacheHelper
+from cookbook.helper.synonym_service import invalidate_space_index
 from cookbook.helper.unit_conversion_helper import UnitConversionHelper
 from cookbook.managers import DICTIONARY
-from cookbook.models import Food, PropertyType, Recipe, SearchFields, SearchPreference, Step, Unit, UserPreference, UserSpace
+from cookbook.models import Food, Keyword, PropertyType, Recipe, SearchFields, SearchPreference, SearchSynonym, Step, Unit, UserPreference, UserSpace
 
 SQLITE = True
 if settings.DATABASES['default']['ENGINE'] == 'django.db.backends.postgresql':
@@ -165,3 +166,57 @@ def invalidate_household_cache_on_save(sender, instance=None, **kwargs):
 def invalidate_household_cache_on_delete(sender, instance=None, **kwargs):
     if instance and instance.household_id:
         caches['default'].delete(f'household_user_ids_{instance.space_id}_{instance.household_id}')
+
+
+# --------------------------------------------------------------------------- #
+# Search synonym index cache invalidation
+# --------------------------------------------------------------------------- #
+
+@receiver(post_save, sender=SearchSynonym)
+def invalidate_synonym_index_on_save(sender, instance=None, **kwargs):
+    if instance and instance.space_id:
+        invalidate_space_index(instance.space_id)
+
+
+@receiver(post_delete, sender=SearchSynonym)
+def invalidate_synonym_index_on_delete(sender, instance=None, **kwargs):
+    if instance and instance.space_id:
+        invalidate_space_index(instance.space_id)
+
+
+def _synonym_references_canonical(instance) -> bool:
+    """True if the Food/Keyword is used as a canonical target by any synonym."""
+    with scopes_disabled():
+        if isinstance(instance, Food):
+            return SearchSynonym.objects.filter(canonical_food=instance).exists()
+        if isinstance(instance, Keyword):
+            return SearchSynonym.objects.filter(canonical_keyword=instance).exists()
+    return False
+
+
+@receiver(post_save, sender=Food)
+def invalidate_synonym_index_on_food_rename(sender, instance=None, **kwargs):
+    # Food saves also fire for inheritance/tree housekeeping; only invalidate
+    # when the food actually backs a synonym (its live name feeds the graph).
+    if instance and instance.space_id and _synonym_references_canonical(instance):
+        invalidate_space_index(instance.space_id)
+
+
+@receiver(post_save, sender=Keyword)
+def invalidate_synonym_index_on_keyword_rename(sender, instance=None, **kwargs):
+    if instance and instance.space_id and _synonym_references_canonical(instance):
+        invalidate_space_index(instance.space_id)
+
+
+@receiver(post_delete, sender=Food)
+def invalidate_synonym_index_on_food_delete(sender, instance=None, **kwargs):
+    # The CASCADE on SearchSynonym.canonical_food removes the mappings and fires
+    # SearchSynonym post_delete; invalidate here as well for the cached graph.
+    if instance and instance.space_id:
+        invalidate_space_index(instance.space_id)
+
+
+@receiver(post_delete, sender=Keyword)
+def invalidate_synonym_index_on_keyword_delete(sender, instance=None, **kwargs):
+    if instance and instance.space_id:
+        invalidate_space_index(instance.space_id)
