@@ -1346,6 +1346,11 @@ class ShoppingListEntry(ExportModelOperationsMixin('shopping_list_entry'), model
     completed_at = models.DateTimeField(null=True, blank=True)
     delay_until = models.DateTimeField(null=True, blank=True)
 
+    # Set when this entry was generated as the uncovered gap of a meal-plan
+    # inventory reservation (see InventoryReservation). Null for ordinary entries.
+    reservation = models.ForeignKey('InventoryReservation', on_delete=models.CASCADE, null=True, blank=True,
+                                    related_name='shopping_gaps')
+
     space = models.ForeignKey(Space, on_delete=models.CASCADE)
     objects = ScopedManager(space='space')
 
@@ -1428,6 +1433,121 @@ class InventoryLog(models.Model, PermissionModelMixin):
 
     class Meta:
         ordering = ('created_at',)
+
+
+class InventoryReservation(models.Model, PermissionModelMixin):
+    """
+    Confirmed stock reservation for a single :class:`MealPlan`.
+
+    A confirmation is the atomic unit of the "use pantry stock first, put the
+    shortage on the shopping list" flow:
+
+    * :class:`InventoryReservationAllocation` rows record the FEFO batch
+      allocations and the amounts deducted from each ``InventoryEntry``;
+    * the deducted amounts are applied to ``InventoryEntry.amount`` together
+      with ``InventoryLog`` audit rows;
+    * uncovered demand is written as ``ShoppingListEntry`` gap rows linked via
+      ``ShoppingListEntry.reservation``.
+
+    At most one *active* reservation exists per meal plan (partial unique
+    constraint), so repeating a confirmation is idempotent and never deducts
+    stock twice. Releasing a reservation returns its still-unconsumed
+    allocations to the batches.
+    """
+
+    STATUS_ACTIVE = 'active'
+    STATUS_RELEASED = 'released'
+    STATUS_CONSUMED = 'consumed'
+    STATUS_CHOICES = [
+        (STATUS_ACTIVE, _('Reserved')),
+        (STATUS_RELEASED, _('Released')),
+        (STATUS_CONSUMED, _('Consumed')),
+    ]
+
+    meal_plan = models.ForeignKey(MealPlan, on_delete=models.CASCADE, related_name='inventory_reservations')
+    shopping_list = models.ForeignKey(ShoppingList, on_delete=models.SET_NULL, null=True, blank=True,
+                                      related_name='inventory_reservations')
+
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_ACTIVE)
+    # Snapshot of the meal plan servings the reservation was calculated for.
+    servings = models.DecimalField(default=1, max_digits=8, decimal_places=4)
+
+    # Optional client-supplied idempotency key (unique when provided).
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True, unique=True)
+
+    created_by = models.ForeignKey(User, on_delete=models.PROTECT)
+    confirmed_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    objects = ScopedManager(space='space')
+
+    def __str__(self):
+        return f'Inventory reservation #{self.pk} for meal plan #{self.meal_plan_id} ({self.status})'
+
+    class Meta:
+        ordering = ('-confirmed_at', '-pk')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['meal_plan'],
+                condition=Q(status='active'),
+                name='unique_active_inventory_reservation_per_mealplan',
+            ),
+        ]
+
+
+class InventoryReservationAllocation(models.Model, PermissionModelMixin):
+    """
+    One FEFO allocation of a reservation against a single ``InventoryEntry``
+    batch (one row per touched batch).
+    """
+
+    STATUS_ACTIVE = 'active'
+    STATUS_RELEASED = 'released'
+    STATUS_CHOICES = [
+        (STATUS_ACTIVE, _('Reserved')),
+        (STATUS_RELEASED, _('Released')),
+    ]
+
+    reservation = models.ForeignKey(InventoryReservation, on_delete=models.CASCADE, related_name='allocations')
+    entry = models.ForeignKey(InventoryEntry, on_delete=models.PROTECT, related_name='reservation_allocations')
+    food = models.ForeignKey(Food, on_delete=models.PROTECT, related_name='reservation_allocations')
+    # Recipe ingredient line this allocation contributes to (audit / replay).
+    ingredient = models.ForeignKey(
+        Ingredient, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reservation_allocations')
+    # Unit of the stock batch (the unit in which allocated_amount is deducted).
+    unit = models.ForeignKey(Unit, on_delete=models.SET_NULL, null=True, blank=True,
+                             related_name='reservation_allocation_units')
+    # Unit the recipe ingredient is expressed in (required_amount).
+    required_unit = models.ForeignKey(Unit, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    # Portion of the recipe demand covered by this batch, in required_unit.
+    required_amount = models.DecimalField(default=0, decimal_places=16, max_digits=32)
+    # Amount actually taken from the batch, in the batch unit (deducted from InventoryEntry.amount).
+    allocated_amount = models.DecimalField(default=0, decimal_places=16, max_digits=32)
+    # Conversion rate from required_unit to the batch unit (required_amount * factor ~= allocated_amount).
+    conversion_factor = models.DecimalField(default=1, decimal_places=16, max_digits=32)
+
+    # Expiry snapshot of the batch at allocation time (FEFO audit trail).
+    expires = models.DateField(null=True, blank=True)
+
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_ACTIVE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    objects = ScopedManager(space='space')
+
+    def __str__(self):
+        return f'Allocation #{self.pk} of reservation #{self.reservation_id}: {self.allocated_amount} from entry #{self.entry_id}'
+
+    class Meta:
+        ordering = ('id',)
+        indexes = [
+            Index(fields=['reservation', 'status']),
+            Index(fields=['entry', 'status']),
+        ]
 
 
 class ShareLink(ExportModelOperationsMixin('share_link'), models.Model, PermissionModelMixin):

@@ -4,7 +4,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.postgres.search import SearchVector
 from django.core.cache import caches
-from django.db.models.signals import post_delete, post_save, pre_save
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import translation
 from django_scopes import scopes_disabled
@@ -12,7 +12,7 @@ from django_scopes import scopes_disabled
 from cookbook.helper.cache_helper import CacheHelper
 from cookbook.helper.unit_conversion_helper import UnitConversionHelper
 from cookbook.managers import DICTIONARY
-from cookbook.models import Food, PropertyType, Recipe, SearchFields, SearchPreference, Step, Unit, UserPreference, UserSpace
+from cookbook.models import Food, MealPlan, PropertyType, Recipe, SearchFields, SearchPreference, Step, Unit, UserPreference, UserSpace
 
 SQLITE = True
 if settings.DATABASES['default']['ENGINE'] == 'django.db.backends.postgresql':
@@ -165,3 +165,17 @@ def invalidate_household_cache_on_save(sender, instance=None, **kwargs):
 def invalidate_household_cache_on_delete(sender, instance=None, **kwargs):
     if instance and instance.household_id:
         caches['default'].delete(f'household_user_ids_{instance.space_id}_{instance.household_id}')
+
+
+@receiver(pre_delete, sender=MealPlan)
+def release_inventory_reservations_on_meal_plan_delete(sender, instance=None, **kwargs):
+    """Cancel a meal plan -> return its still-unconsumed reserved stock.
+
+    Runs inside the meal-plan deletion transaction; the reservation rows are
+    then cascade-deleted with the meal plan after the stock has been credited
+    back and the generated unchecked shopping gaps removed.
+    """
+    if instance is None:
+        return
+    from cookbook.helper.inventory_reservation import release_meal_plan_reservations
+    release_meal_plan_reservations(instance)

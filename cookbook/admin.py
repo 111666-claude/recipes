@@ -18,7 +18,8 @@ from .models import (BookmarkletImport, Comment, CookLog, CustomFilter, Food, Im
                      ShoppingListEntry, ShoppingListRecipe, Space, Step, Storage,
                      Supermarket, SupermarketCategory, SupermarketCategoryRelation, Sync, SyncLog,
                      TelegramBot, Unit, UnitConversion, UserFile, UserPreference, UserSpace,
-                     ViewLog, ConnectorConfig, AiProvider, AiLog)
+                     ViewLog, ConnectorConfig, AiProvider, AiLog,
+                     InventoryReservation, InventoryReservationAllocation)
 
 admin.site.login = secure_admin_login(admin.site.login)
 
@@ -398,6 +399,39 @@ class ShoppingListEntryAdmin(admin.ModelAdmin):
 
 
 admin.site.register(ShoppingListEntry, ShoppingListEntryAdmin)
+
+
+class InventoryReservationAllocationInline(admin.TabularInline):
+    model = InventoryReservationAllocation
+    extra = 0
+    readonly_fields = ('reservation', 'entry', 'food', 'ingredient', 'unit', 'required_unit',
+                       'required_amount', 'allocated_amount', 'conversion_factor', 'expires', 'status',
+                       'created_at', 'space')
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+class InventoryReservationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'meal_plan', 'status', 'servings', 'shopping_list', 'created_by', 'confirmed_at',
+                    'released_at')
+    list_filter = ('status', 'space')
+    search_fields = ('meal_plan__title', 'meal_plan__recipe__name', 'created_by__username', 'idempotency_key')
+    inlines = (InventoryReservationAllocationInline,)
+
+
+admin.site.register(InventoryReservation, InventoryReservationAdmin)
+
+
+class InventoryReservationAllocationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'reservation', 'entry', 'food', 'allocated_amount', 'unit', 'required_amount',
+                    'required_unit', 'expires', 'status')
+    list_filter = ('status', 'expires', 'space')
+    search_fields = ('reservation__id', 'entry__code', 'food__name')
+
+
+admin.site.register(InventoryReservationAllocation, InventoryReservationAllocationAdmin)
 
 
 class ShareLinkAdmin(admin.ModelAdmin):

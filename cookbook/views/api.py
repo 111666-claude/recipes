@@ -34,7 +34,7 @@ from django.db.models.fields import BooleanField
 from django.db.models.fields.related import ForeignObjectRel
 from django.db.models.functions import Coalesce, Lower
 from django.db.models.signals import post_save
-from django.http import FileResponse, HttpResponse, JsonResponse
+from django.http import FileResponse, HttpResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.utils import timezone
@@ -82,10 +82,18 @@ from cookbook.helper.permission_helper import (CustomIsAdmin, CustomIsOwner, Cus
                                                above_space_limit,
                                                has_group_permission, is_space_owner,
                                                switch_user_active_space, CustomAiProviderPermission, IsCreateDRF, CustomIsOwnerDestroyOnly, CustomIsHousehold,
-                                               get_household_user_ids, has_recipe_permission)
+                                               get_household_user_ids, has_recipe_permission,
+                                               has_meal_plan_permission)
 from cookbook.helper.recipe_search import RecipeSearch
 from cookbook.helper.recipe_url_import import clean_dict, get_from_youtube_scraper, get_images_from_soup
 from cookbook.helper.shopping_helper import RecipeShoppingEditor
+from cookbook.helper.inventory_reservation import (
+    ReservationError,
+    ReservationStateError,
+    confirm_meal_plan_reservation,
+    preview_meal_plan_reservation,
+    release_reservation,
+)
 from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, CookLog, CustomFilter, ExportLog, Food,
                              FoodInheritField, FoodProperty, ImportLog, Ingredient,
                              InviteLink, Keyword, MealPlan, MealType, Property, PropertyType, Recipe, RecipeBook,
@@ -93,7 +101,8 @@ from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, Coo
                              ShoppingListRecipe, Space, Step, Storage, Supermarket, SupermarketCategory,
                              SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, RecipeImport, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
-                             InventoryLocation, InventoryEntry, InventoryLog, Household
+                             InventoryLocation, InventoryEntry, InventoryLog, Household,
+                             InventoryReservation
                              )
 from cookbook.provider.dropbox import Dropbox
 from cookbook.provider.local import Local
@@ -113,6 +122,8 @@ from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, Au
                                  ShoppingListEntrySerializer, ShoppingListRecipeSerializer, SpaceSerializer,
                                  StepSerializer, StorageSerializer,
                                  InventoryLocationSerializer, InventoryEntrySerializer, InventoryLogSerializer,
+                                 InventoryReservationSerializer,
+                                 InventoryReservationActionSerializer,
                                  SupermarketCategoryRelationSerializer, SupermarketCategorySerializer,
                                  SupermarketSerializer, SyncLogSerializer, SyncSerializer,
                                  UnitConversionSerializer, UnitSerializer, UserFileSerializer, UserPreferenceSerializer,
@@ -920,6 +931,113 @@ class InventoryLogViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(entry__food_id=food_id)
 
         return queryset.order_by('-created_at')
+
+
+class InventoryReservationViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
+    """Meal-plan inventory reservation: FEFO preview, atomic confirm, release.
+
+    ``POST /api/inventory-reservation/preview/``  {"meal_plan": id}
+    ``POST /api/inventory-reservation/confirm/``  {"meal_plan": id, "shopping_list"?: id}
+    ``POST /api/inventory-reservation/{pk}/release/``
+    ``GET  /api/inventory-reservation/?meal_plan=id``
+    """
+
+    queryset = InventoryReservation.objects
+    serializer_class = InventoryReservationSerializer
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+
+    def get_queryset(self):
+        queryset = self.queryset.filter(space=self.request.space).prefetch_related(
+            'allocations__entry__inventory_location', 'allocations__unit', 'allocations__required_unit',
+            'shopping_gaps__food', 'shopping_gaps__unit',
+        )
+        if meal_plan_id := self.request.query_params.get('meal_plan'):
+            queryset = queryset.filter(meal_plan_id=meal_plan_id)
+        return queryset
+
+    def _get_accessible_meal_plan(self, meal_plan_id):
+        meal_plan = get_object_or_404(MealPlan, pk=meal_plan_id, space=self.request.space)
+        # Same household/owner + recipe permission boundary as the meal-plan endpoint.
+        if not has_meal_plan_permission(self.request, meal_plan):
+            raise Http404()
+        return meal_plan
+
+    @decorators.action(detail=False, methods=['post'])
+    def preview(self, request):
+        serializer = InventoryReservationActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        meal_plan = self._get_accessible_meal_plan(serializer.validated_data['meal_plan'])
+
+        try:
+            lines = preview_meal_plan_reservation(
+                meal_plan, actor=request.user, user_space=getattr(request, 'user_space', None))
+        except ReservationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            'meal_plan_id': meal_plan.id,
+            'servings': str(meal_plan.servings),
+            'recipe_servings': meal_plan.recipe.servings if meal_plan.recipe else None,
+            'lines': [line.to_dict() for line in lines],
+        }, status=status.HTTP_200_OK)
+
+    @decorators.action(detail=False, methods=['post'])
+    def confirm(self, request):
+        serializer = InventoryReservationActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        meal_plan = self._get_accessible_meal_plan(data['meal_plan'])
+
+        shopping_list = None
+        if shopping_list_id := data.get('shopping_list'):
+            shopping_list = get_object_or_404(ShoppingList, pk=shopping_list_id, space=request.space)
+
+        try:
+            report = confirm_meal_plan_reservation(
+                meal_plan,
+                request.user,
+                shopping_list=shopping_list,
+                user_space=getattr(request, 'user_space', None),
+                idempotency_key=data.get('idempotency_key') or None,
+            )
+        except ReservationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        reservation_data = InventoryReservationSerializer(
+            report.reservation, context={'request': request}).data
+        return Response(
+            {
+                'already_confirmed': report.already_confirmed,
+                'reservation': reservation_data,
+                'lines': [line.to_dict() for line in report.lines],
+            },
+            status=status.HTTP_200_OK if report.already_confirmed else status.HTTP_201_CREATED,
+        )
+
+    @decorators.action(detail=True, methods=['post'])
+    def release(self, request, pk=None):
+        reservation = get_object_or_404(InventoryReservation, pk=pk, space=request.space)
+        if not has_meal_plan_permission(request, reservation.meal_plan):
+            raise Http404()
+        try:
+            report = release_reservation(reservation, actor=request.user)
+        except ReservationStateError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+
+        reservation.refresh_from_db()
+        return Response(
+            {
+                'released': not report.already_released,
+                'already_released': report.already_released,
+                'released_allocations': report.released_allocations,
+                'returned_total': str(report.returned_total),
+                'deleted_gap_entries': report.deleted_gap_entries,
+                'reservation': InventoryReservationSerializer(
+                    reservation, context={'request': request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class SyncViewSet(LoggingMixin, viewsets.ModelViewSet, DeleteRelationMixing):

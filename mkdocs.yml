@@ -44,6 +44,7 @@ nav:
   - Features:
       - Templating: features/templating.md
       - Shopping: features/shopping.md
+      - Meal Plan Inventory Reservations: features/inventory_reservation.md
       - Authentication: features/authentication.md
       - Automation: features/automation.md
       - Connectors: features/connectors.md
