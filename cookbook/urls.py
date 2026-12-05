@@ -101,6 +101,9 @@ urlpatterns = [
     path('view/recipe/<int:pk>/<slug:share>', views.redirect_recipe_share_view, name='redirect_recipe_share_view'),
 
     path('api/import/', api.AppImportView.as_view(), name='view_import'),
+    path('api/import/recipesage/preview/', import_export.RecipeSageImportPreviewView.as_view(), name='api_recipesage_import_preview'),
+    path('api/import/recipesage/session/<uuid:session_id>/', import_export.RecipeSageImportSessionView.as_view(), name='api_recipesage_import_session'),
+    path('api/import/recipesage/session/<uuid:session_id>/confirm/', import_export.RecipeSageImportConfirmView.as_view(), name='api_recipesage_import_confirm'),
     path('api/export/', api.AppExportView.as_view(), name='api_export'),
     path('api/get_external_file_link/<int:pk>/', api.get_external_file_link, name='api_get_external_file_link'),
     path('api/get_recipe_file/<int:pk>/', api.get_recipe_file, name='api_get_recipe_file'),

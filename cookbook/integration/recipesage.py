@@ -3,6 +3,10 @@ import html
 import json
 from io import BytesIO
 
+from django.db import transaction
+from django.utils.translation import gettext as _
+from django_scopes import scope
+
 from cookbook.helper.HelperFunctions import safe_request
 from cookbook.helper.ingredient_parser import IngredientParser
 from cookbook.helper.recipe_url_import import parse_servings, parse_servings_text, parse_time
@@ -11,6 +15,127 @@ from cookbook.models import Ingredient, Keyword, Recipe, Step
 
 
 class RecipeSage(Integration):
+
+    # keys that get_recipe_from_file() relies on, used to detect broken recipes during preview
+    REQUIRED_RECIPE_KEYS = ('name', 'recipeYield', 'recipeInstructions', 'recipeIngredient', 'image')
+
+    def validate_recipe_data(self, data):
+        """
+        Checks that a parsed recipe object contains everything needed for the import.
+        :param data: parsed recipe dict
+        :raises ValueError: if the recipe cannot be imported
+        """
+        if not isinstance(data, dict):
+            raise ValueError(_('Recipe is not a valid RecipeSage recipe object'))
+        missing_keys = [k for k in self.REQUIRED_RECIPE_KEYS if k not in data]
+        if missing_keys:
+            raise ValueError(_('Recipe is missing required fields') + ': ' + ', '.join(missing_keys))
+        if not str(data.get('name') or '').strip():
+            raise ValueError(_('Recipe does not have a name'))
+
+    def split_recipe_file_strict(self, file):
+        """
+        Like split_recipe_file() but raises instead of returning None when the data cannot be parsed.
+        :param file: bytes or file like object containing the recipe JSON
+        :return: list of recipe dicts
+        """
+        if isinstance(file, bytes):
+            file = BytesIO(file)
+        data_list = self.split_recipe_file(file)
+        if not data_list:
+            raise ValueError(_('File does not contain valid RecipeSage JSON data'))
+        if isinstance(data_list, dict):
+            # a file can contain a single recipe object instead of a list of recipes
+            data_list = [data_list]
+        return data_list
+
+    def preview_import(self, files, import_duplicates=False):
+        """
+        Parses the given RecipeSage zip backups without writing anything to the database or file storage.
+        :param files: list of {'file': in memory file, 'name': filename} dicts
+        :param import_duplicates: if true recipes that already exist would be imported anyway
+        :return: dict with recipes that would be created ('new'), skipped ('duplicates') and broken files ('errors')
+        """
+        preview = {'new': [], 'duplicates': [], 'errors': []}
+        with scope(space=self.request.space):
+            for f in files:
+                try:
+                    import_zip = self.get_zip_file(f['file'])
+                except Exception as e:
+                    preview['errors'].append({'file': f['name'], 'error': str(e)})
+                    continue
+                with import_zip:
+                    for z in import_zip.filelist:
+                        if not self.import_file_name_filter(z):
+                            continue
+                        try:
+                            data_list = self.split_recipe_file_strict(self.safe_read(import_zip, z.filename))
+                            for d in data_list:
+                                self.validate_recipe_data(d)
+                                name = d['name'].strip()
+                                if not import_duplicates and Recipe.objects.filter(space=self.request.space, name=name).exists():
+                                    preview['duplicates'].append(name)
+                                else:
+                                    preview['new'].append(name)
+                        except Exception as e:
+                            preview['errors'].append({'file': z.filename, 'error': str(e)})
+        return preview
+
+    def do_import_atomic(self, files, il, import_duplicates=False):
+        """
+        Imports all recipes from the given RecipeSage zip backups in a single database transaction.
+        If anything fails the whole batch is rolled back and images already written to storage are
+        deleted again, so no partially imported recipes or orphaned images remain.
+        :param files: list of {'file': in memory file, 'name': filename} dicts
+        :param il: ImportLog object
+        :param import_duplicates: if true duplicates are imported as well
+        :raises Exception: re-raises whatever caused the import to fail after rolling back
+        """
+        with scope(space=self.request.space):
+            self.import_log = il
+            self.import_duplicates = import_duplicates
+            il.keyword = self.get_import_keyword()
+
+            recipe_images = []
+            try:
+                with transaction.atomic():
+                    for f in files:
+                        import_zip = self.get_zip_file(f['file'])
+                        with import_zip:
+                            for z in import_zip.filelist:
+                                if not self.import_file_name_filter(z):
+                                    continue
+                                data_list = self.split_recipe_file_strict(self.safe_read(import_zip, z.filename))
+                                il.total_recipes += len(data_list)
+                                for d in data_list:
+                                    self.validate_recipe_data(d)
+                                    recipe = self.get_recipe_from_file(d)
+                                    if recipe.image:
+                                        recipe_images.append(recipe.image)
+                                    recipe.keywords.add(self.keyword)
+                                    il.msg += self.get_recipe_processed_msg(recipe)
+                                    self.handle_duplicates(recipe, import_duplicates)
+                                    il.imported_recipes += 1
+            except Exception as e:
+                # the database transaction was rolled back, remove images that were already written to storage
+                for image in recipe_images:
+                    try:
+                        image.delete(save=False)
+                    except Exception:
+                        pass
+                self.handle_exception(e, log=il, message='-------------------- \nERROR \n' + str(e) + '\n' + _(
+                    'The import failed and was completely rolled back, no recipes were imported.') + '\n--------------------\n')
+                il.imported_recipes = 0
+                il.running = False
+                il.save()
+                raise
+
+            if len(self.ignored_recipes) > 0:
+                il.msg += '\n' + _('The following recipes were ignored because they already existed:') + ' ' + ', '.join(self.ignored_recipes) + '\n\n'
+
+            il.msg += (_('Imported %s recipes.') % Recipe.objects.filter(keywords=self.keyword).count()) + '\n'
+            il.running = False
+            il.save()
 
     def get_recipe_from_file(self, file):
 

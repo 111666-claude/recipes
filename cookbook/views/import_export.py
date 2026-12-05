@@ -1,14 +1,20 @@
+import io
 import re
 import threading
+import uuid
 
 from django.core.cache import cache
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, render, redirect
 from django.urls import reverse
 from django.utils.translation import gettext as _
+from rest_framework import status
+from rest_framework.parsers import MultiPartParser
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from cookbook.forms import ExportForm, ImportExportBase
-from cookbook.helper.permission_helper import has_group_permission
+from cookbook.helper.permission_helper import CustomIsUser, CustomTokenHasReadWriteScope, has_group_permission
 from cookbook.helper.recipe_search import RecipeSearch
 from cookbook.integration.cheftap import ChefTap
 from cookbook.integration.chowdown import Chowdown
@@ -36,8 +42,11 @@ from cookbook.integration.recipesage import RecipeSage
 from cookbook.integration.rezeptsuitede import Rezeptsuitede
 from cookbook.integration.rezkonv import RezKonv
 from cookbook.integration.saffron import Saffron
-from cookbook.models import ExportLog, Recipe
+from cookbook.models import ExportLog, ImportLog, Recipe
 from recipes import settings
+
+IMPORT_SESSION_CACHE_PREFIX = 'recipesage_import_session_'
+IMPORT_SESSION_CACHE_DURATION = 60 * 60  # preview sessions are valid for one hour
 
 
 def get_integration(request, export_type):
@@ -112,3 +121,114 @@ def export_file(request, pk):
     response = HttpResponse(cacheData['file'], content_type='application/force-download')
     response['Content-Disposition'] = 'attachment; filename="' + cacheData['filename'] + '"'
     return response
+
+
+def get_import_session(request, session_id):
+    """
+    Returns the RecipeSage import session with the given id if it belongs to the
+    current user and space, None otherwise (so other users/spaces cannot even
+    tell that a session exists).
+    """
+    session = cache.get(f'{IMPORT_SESSION_CACHE_PREFIX}{session_id}')
+    if session is None or session['user_id'] != request.user.pk or session['space_id'] != request.space.pk:
+        return None
+    return session
+
+
+class RecipeSageImportPreviewView(APIView):
+    """
+    Side effect free preview of a RecipeSage zip backup import.
+    Parses the uploaded files and returns which recipes would be created, which
+    would be skipped as duplicates and which files are broken, without writing
+    anything to the database or file storage. The uploaded files and options are
+    stored in an import session so a later confirm uses exactly the data that was previewed.
+    """
+    parser_classes = [MultiPartParser]
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+
+    def post(self, request, *args, **kwargs):
+        files = []
+        for f in request.FILES.getlist('files'):
+            files.append({'file': io.BytesIO(f.read()), 'name': f.name})
+        if not files:
+            return Response({'error': True, 'msg': _('No files were uploaded')}, status=status.HTTP_400_BAD_REQUEST)
+
+        duplicates = str(request.POST.get('duplicates', '')).lower() in ('true', '1', 'on')
+
+        integration = RecipeSage(request, ImportExportBase.RECIPESAGE)
+        preview = integration.preview_import(files, import_duplicates=duplicates)
+
+        session_id = str(uuid.uuid4())
+        cache.set(f'{IMPORT_SESSION_CACHE_PREFIX}{session_id}', {
+            'user_id': request.user.pk,
+            'space_id': request.space.pk,
+            'files': [{'name': f['name'], 'content': f['file'].getvalue()} for f in files],
+            'options': {'duplicates': duplicates},
+            'preview': preview,
+            'status': 'pending',
+            'result': None,
+        }, IMPORT_SESSION_CACHE_DURATION)
+
+        return Response({'session_id': session_id, 'preview': preview}, status=status.HTTP_200_OK)
+
+
+class RecipeSageImportSessionView(APIView):
+    """
+    Returns the preview (and once confirmed the result) of a RecipeSage import session.
+    Sessions can only be read by the user that created them in the same space.
+    """
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+
+    def get(self, request, session_id, *args, **kwargs):
+        session = get_import_session(request, session_id)
+        if session is None:
+            return Response({'error': True, 'msg': _('Import session not found')}, status=status.HTTP_404_NOT_FOUND)
+        return Response({
+            'session_id': str(session_id),
+            'status': session['status'],
+            'preview': session['preview'],
+            'result': session['result'],
+        }, status=status.HTTP_200_OK)
+
+
+class RecipeSageImportConfirmView(APIView):
+    """
+    Confirms a RecipeSage import session. Imports exactly the files and options that
+    were used for the preview, in a single transaction: if anything fails the whole
+    batch is rolled back. Confirming an already confirmed session returns the original
+    result again instead of importing twice.
+    """
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+
+    def post(self, request, session_id, *args, **kwargs):
+        session = get_import_session(request, session_id)
+        if session is None:
+            return Response({'error': True, 'msg': _('Import session not found')}, status=status.HTTP_404_NOT_FOUND)
+
+        if session['status'] != 'pending':
+            # repeated confirm returns the result of the first confirm
+            return Response(session['result'], status=status.HTTP_200_OK)
+
+        integration = RecipeSage(request, ImportExportBase.RECIPESAGE)
+        il = ImportLog.objects.create(type=ImportExportBase.RECIPESAGE, created_by=request.user, space=request.space)
+        files = [{'file': io.BytesIO(f['content']), 'name': f['name']} for f in session['files']]
+
+        try:
+            integration.do_import_atomic(files, il, import_duplicates=session['options']['duplicates'])
+            session['status'] = 'done'
+            session['result'] = {
+                'status': 'done',
+                'import_id': il.pk,
+                'imported_recipes': il.imported_recipes,
+                'ignored_recipes': integration.ignored_recipes,
+            }
+        except Exception as e:
+            session['status'] = 'failed'
+            session['result'] = {
+                'status': 'failed',
+                'import_id': il.pk,
+                'error': str(e),
+            }
+
+        cache.set(f'{IMPORT_SESSION_CACHE_PREFIX}{session_id}', session, IMPORT_SESSION_CACHE_DURATION)
+        return Response(session['result'], status=status.HTTP_200_OK)

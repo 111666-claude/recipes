@@ -42,20 +42,28 @@ class Integration:
         self.request = request
         self.export_type = export_type
         self.ignored_recipes = []
+        self.keyword = None
 
-        description = f'Imported by {request.user.get_user_display_name()} at {date_format(timezone.now(), "DATETIME_FORMAT")}. Type: {export_type}'
+    def get_import_keyword(self):
+        """
+        Returns the keyword used to tag all recipes of this import, creating it (and its parent) on first call.
+        Creation is deferred so that side effect free operations (e.g. import previews) don't write to the database.
+        """
+        if self.keyword is None:
+            description = f'Imported by {self.request.user.get_user_display_name()} at {date_format(timezone.now(), "DATETIME_FORMAT")}. Type: {self.export_type}'
 
-        try:
-            last_kw = Keyword.objects.filter(name__regex=r'^(Import [0-9]+)', space=request.space).latest('created_at')
-            name = f'Import {int(last_kw.name.replace("Import ", "")) + 1}'
-        except (ObjectDoesNotExist, ValueError):
-            name = 'Import 1'
+            try:
+                last_kw = Keyword.objects.filter(name__regex=r'^(Import [0-9]+)', space=self.request.space).latest('created_at')
+                name = f'Import {int(last_kw.name.replace("Import ", "")) + 1}'
+            except (ObjectDoesNotExist, ValueError):
+                name = 'Import 1'
 
-        parent, created = Keyword.objects.get_or_create(name='Import', space=request.space)
-        try:
-            self.keyword = parent.add_child(name=name, description=description, space=request.space)
-        except (IntegrityError, ValueError):  # in case, for whatever reason, the name does exist append UUID to it. Not nice but works for now.
-            self.keyword = parent.add_child(name=f'{name} {str(uuid.uuid4())[0:8]}', description=description, space=request.space)
+            parent, created = Keyword.objects.get_or_create(name='Import', space=self.request.space)
+            try:
+                self.keyword = parent.add_child(name=name, description=description, space=self.request.space)
+            except (IntegrityError, ValueError):  # in case, for whatever reason, the name does exist append UUID to it. Not nice but works for now.
+                self.keyword = parent.add_child(name=f'{name} {str(uuid.uuid4())[0:8]}', description=description, space=self.request.space)
+        return self.keyword
 
     def get_zip_file(self, file):
         """
@@ -165,6 +173,7 @@ class Integration:
         with scope(space=self.request.space):
             self.import_log = il
             self.import_duplicates = import_duplicates
+            self.get_import_keyword()
 
             self.import_meal_plans = meal_plans
             self.import_shopping_lists = shopping_lists
