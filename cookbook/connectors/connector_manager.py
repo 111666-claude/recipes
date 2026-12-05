@@ -1,34 +1,39 @@
 import asyncio
 import logging
-import queue
-import threading
 from asyncio import Task
-from dataclasses import dataclass
 from enum import Enum
 from logging import Logger
 from types import UnionType
-from typing import List, Any, Dict, Optional, Type
+from typing import Any, Dict, List, Optional, Type
 
-from django.conf import settings
-from django_scopes import scope
+from django.db import transaction
 
 from cookbook.connectors.connector import Connector, ShoppingListEntryDTO
 from cookbook.connectors.homeassistant import HomeAssistant
-from cookbook.models import ShoppingListEntry, Space, ConnectorConfig
+from cookbook.connectors.outbox import (
+    ACTION_CREATED,
+    ACTION_DELETED,
+    ACTION_UPDATED,
+    OutboxDispatcher,
+    record_outbox_event,
+)
+from cookbook.models import ShoppingListEntry, ConnectorConfig
 
 REGISTERED_CLASSES: UnionType | Type = ShoppingListEntry
 
-
+# ActionType is the stable public enum used by signals and the explicit
+# ConnectorManager.add_work(...) hand-offs (shopping helper / bulk API).
 class ActionType(Enum):
     CREATED = 1
     UPDATED = 2
     DELETED = 3
 
 
-@dataclass
-class Work:
-    instance: REGISTERED_CLASSES | ConnectorConfig
-    actionType: ActionType
+_ACTION_TYPE_TO_OUTBOX = {
+    ActionType.CREATED: ACTION_CREATED,
+    ActionType.UPDATED: ACTION_UPDATED,
+    ActionType.DELETED: ACTION_DELETED,
+}
 
 
 class Singleton(type):
@@ -40,54 +45,90 @@ class Singleton(type):
         return cls._instances[cls]
 
 
-# The way ConnectionManager works is as follows:
-# 1. On init, it starts a worker & creates a queue for 'Work'
-# 2. Then any time its called, it verifies the type of action (create/update/delete) and if the item is of interest, pushes the Work (non-blocking) to the queue.
-# 3. The worker consumes said work from the queue.
-# 3.1 If the work is of type ConnectorConfig, it flushes its cache of known connectors (per space.id)
-# 3.2 If work is of type REGISTERED_CLASSES, it asynchronously fires of all connectors and wait for them to finish (runtime should depend on the 'slowest' connector)
-# 4. Work is marked as consumed, and next entry of the queue is consumed.
-# Each 'Work' is processed in sequential by the worker, so the throughput is about [workers * the slowest connector]
-# The Singleton class is used for ConnectorManager to have a self-reference and so Python does not garbage collect it
+# The ConnectorManager is the signal-facing facade for connector delivery.
+#
+# Delivery is no longer an in-process queue of Work objects: every shopping
+# entry change is first persisted as a recoverable ConnectorOutboxEvent (see
+# cookbook.connectors.outbox), keyed by a stable event_id and a per-space
+# sequence. The OutboxDispatcher worker claims those records in per-space
+# FIFO order, retries failures with bounded backoff and recovers after
+# restarts. The bounded wake queue inside the dispatcher is only a latency
+# hint - a full wake queue can never drop an event because the database
+# table is the source of truth and is swept periodically / on startup.
+#
+# ConnectorConfig changes still invalidate the per-space connector cache so
+# enabling/disabling or editing a connector takes effect on the next event.
+# The Singleton keeps the manager instance (and hence the signal receiver)
+# alive for the whole process; apps.py connects this instance to the signals.
 class ConnectorManager(metaclass=Singleton):
     _logger: Logger
-    _queue: queue.Queue
-    _listening_to_classes = REGISTERED_CLASSES | ConnectorConfig
+    _dispatcher: OutboxDispatcher
 
-    def __init__(self):
+    def __init__(self, dispatcher: Optional[OutboxDispatcher] = None, *, start_worker: bool = True):
         self._logger = logging.getLogger("recipes.connector")
         self._logger.debug("ConnectorManager initializing")
-        self._queue = queue.Queue(maxsize=settings.EXTERNAL_CONNECTORS_QUEUE_SIZE)
-        self._worker = threading.Thread(target=self.worker, args=(0, self._queue,), daemon=True)
-        self._worker.start()
+        # Tests may inject a custom dispatcher (e.g. a fault-injecting
+        # factory); production uses the default DB-backed one.
+        self._dispatcher = dispatcher or OutboxDispatcher()
+        if start_worker:
+            self._dispatcher.start()
 
-    # Called by post save & post delete signals
+    # Called by post save & post delete signals (connected without a sender
+    # filter in cookbook.apps, so every model save/delete arrives here).
     def __call__(self, instance: Any, **kwargs) -> None:
-        action_type: ActionType
+        action_type = self._action_type_from_kwargs(kwargs)
+        if action_type is None:
+            return
+        self._handle_work(action_type, instance)
+
+    @staticmethod
+    def _action_type_from_kwargs(kwargs: Dict[str, Any]) -> Optional[ActionType]:
         if "created" in kwargs and kwargs["created"]:
-            action_type = ActionType.CREATED
-        elif "created" in kwargs and not kwargs["created"]:
-            action_type = ActionType.UPDATED
-        elif "origin" in kwargs:
-            action_type = ActionType.DELETED
-        else:
+            return ActionType.CREATED
+        if "created" in kwargs and not kwargs["created"]:
+            return ActionType.UPDATED
+        if "origin" in kwargs:
+            # post_delete sends ``origin`` (the model class / queryset origin)
+            return ActionType.DELETED
+        return None
+
+    def _handle_work(self, action_type: ActionType, instance: Any) -> None:
+        # A ConnectorConfig change only refreshes the cached connector set
+        # for its space; it is not a shopping event.
+        if isinstance(instance, ConnectorConfig):
+            if hasattr(instance, "space_id") and instance.space_id is not None:
+                self._dispatcher.invalidate_space_cache(instance.space_id)
             return
 
-        self._add_work(action_type, instance)
+        if not isinstance(instance, self._listening_to_classes) or not hasattr(instance, "space"):
+            return
 
-    def _add_work(self, action_type: ActionType, *instances: REGISTERED_CLASSES):
-        for instance in instances:
-            if not isinstance(instance, self._listening_to_classes) or not hasattr(instance, "space"):
-                continue
-            try:
-                _force_load_instance(instance)
-                self._queue.put_nowait(Work(instance, action_type))
-            except queue.Full:
-                self._logger.info(f"queue was full, so skipping {action_type} of type {type(instance)}")
+        action = _ACTION_TYPE_TO_OUTBOX[action_type]
+        try:
+            record_outbox_event(action, instance)
+        except Exception:
+            # Recording failures must not break the user's save/delete request;
+            # the error is logged and the change itself is already committed
+            # (or will roll back with the caller's transaction).
+            self._logger.exception(
+                "failed to persist connector outbox record for %s action %s",
+                type(instance).__name__, action_type.name,
+            )
+            return
 
-    def stop(self):
-        self._queue.put(None)
-        self._worker.join(timeout=5)
+        # Wake the worker only after the producing transaction commits. In
+        # autocommit mode on_commit runs immediately (the outbox row was
+        # committed by record_outbox_event's own atomic block). The worker
+        # additionally sweeps periodically, so a missed/coalesced wake is
+        # harmless.
+        transaction.on_commit(self._dispatcher.kick)
+
+    @property
+    def _listening_to_classes(self) -> UnionType | Type:
+        return REGISTERED_CLASSES | ConnectorConfig
+
+    def stop(self) -> None:
+        self._dispatcher.stop()
 
     @classmethod
     def is_initialized(cls):
@@ -96,81 +137,20 @@ class ConnectorManager(metaclass=Singleton):
     @staticmethod
     def add_work(action_type: ActionType, *instances: REGISTERED_CLASSES):
         """
-        Manually inject work that failed to come in through the __call__ (aka Django signal)
-        Before the work is processed, we check if the connectionManager is initialized, because if it's not, we don't want to accidentally initialize it.
-        Be careful calling it, because it might result in a instance being processed twice.
+        Manually hand work that did not come through a signal (e.g. entries
+        created via QuerySet.bulk_create, which does not emit signals).
+
+        Before the work is recorded we check that the ConnectorManager is
+        initialized so we do not accidentally start it (and its worker
+        thread) from a code path that only wanted to notify an existing
+        manager. Be careful calling it: it may result in an instance being
+        processed twice if a signal also fires for the same instance.
         """
         if not ConnectorManager.is_initialized():
             return
-        ConnectorManager()._add_work(action_type, *instances)
-
-    @staticmethod
-    def worker(worker_id: int, worker_queue: queue.Queue):
-        logger = logging.getLogger("recipes.connector.worker")
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
-        logger.info(f"started ConnectionManager worker {worker_id}")
-
-        # When multiple workers are used, please make sure the cache is shared across all threads, otherwise it might lead to un-expected behavior.
-        _connectors_cache: Dict[int, List[Connector]] = dict()
-
-        while True:
-            try:
-                item: Optional[Work] = worker_queue.get()
-            except KeyboardInterrupt:
-                break
-
-            if item is None:
-                break
-
-            logger.debug(f"received {item.instance=} with {item.actionType=}")
-
-            # If a Connector was changed/updated, refresh connector from the database for said space
-            refresh_connector_cache = isinstance(item.instance, ConnectorConfig)
-
-            space: Space = item.instance.space
-            connectors: Optional[List[Connector]] = _connectors_cache.get(space.id)
-
-            if connectors is None or refresh_connector_cache:
-                if connectors is not None:
-                    loop.run_until_complete(_close_connectors(connectors))
-
-                with scope(space=space):
-                    connectors: List[Connector] = list()
-                    for config in space.connectorconfig_set.all():
-                        config: ConnectorConfig = config
-                        if not config.enabled:
-                            continue
-
-                        try:
-                            connector: Optional[Connector] = ConnectorManager.get_connected_for_config(config)
-                        except BaseException:
-                            logger.exception(f"failed to initialize {config.name}")
-                            continue
-
-                        if connector is not None:
-                            connectors.append(connector)
-
-                    _connectors_cache[space.id] = connectors
-
-            if len(connectors) == 0 or refresh_connector_cache:
-                worker_queue.task_done()
-                continue
-
-            logger.debug(f"running {len(connectors)} connectors for {item.instance=} with {item.actionType=}")
-
-            loop.run_until_complete(run_connectors(connectors, item.instance, item.actionType))
-            worker_queue.task_done()
-
-        logger.info(f"terminating ConnectionManager worker {worker_id}")
-
-        from django.db import connection
-        connection.close()
-
-        asyncio.set_event_loop(None)
-        loop.close()
+        manager = ConnectorManager()
+        for instance in instances:
+            manager._handle_work(action_type, instance)
 
     @staticmethod
     def get_connected_for_config(config: ConnectorConfig) -> Optional[Connector]:
@@ -179,13 +159,6 @@ class ConnectorManager(metaclass=Singleton):
                 return HomeAssistant(config)
             case _:
                 return None
-
-
-def _force_load_instance(instance: REGISTERED_CLASSES):
-    if isinstance(instance, ShoppingListEntry):
-        _ = instance.food  # Force load food
-        _ = instance.unit  # Force load unit
-        _ = instance.created_by  # Force load created_by
 
 
 async def _close_connectors(connectors: List[Connector]):
@@ -201,6 +174,14 @@ async def _close_connectors(connectors: List[Connector]):
 
 
 async def run_connectors(connectors: List[Connector], instance: REGISTERED_CLASSES, action_type: ActionType):
+    """Legacy direct fan-out used by tests and the historical worker path.
+
+    Builds the DTO from a live instance and invokes the matching handler on
+    every connector concurrently. Connector exceptions are logged (and the
+    other tasks still run), preserving the original fire-and-forget semantics
+    of this helper. The durable outbox dispatcher uses its own strict
+    failure-propagating fan-out so failed deliveries are retried.
+    """
     tasks: List[Task] = list()
 
     if isinstance(instance, ShoppingListEntry):

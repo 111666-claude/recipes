@@ -553,13 +553,22 @@ FDC_API_KEY=DEMO_KEY
 #### Connectors
 
 - `DISABLE_EXTERNAL_CONNECTORS` is a global switch to disable External Connectors entirely.
-- `EXTERNAL_CONNECTORS_QUEUE_SIZE` is the amount of changes that are kept in memory if the worker cannot keep up.
+- `EXTERNAL_CONNECTORS_QUEUE_SIZE` bounds the small in-process wake-up queue used to notify the connector worker. It is only a latency hint: shopping list changes are first persisted as recoverable outbox records (`ConnectorOutboxEvent`), so a full wake queue or a process restart never loses an event.
+- `EXTERNAL_CONNECTORS_OUTBOX_MAX_ATTEMPTS` (default `5`) is the bounded number of delivery attempts before an event is marked `failed` (dead letter) and the per-space queue advances.
+- `EXTERNAL_CONNECTORS_OUTBOX_BASE_DELAY` (default `1.0` seconds) and `EXTERNAL_CONNECTORS_OUTBOX_MAX_DELAY` (default `60.0` seconds) configure the bounded exponential backoff between retries.
+- `EXTERNAL_CONNECTORS_OUTBOX_POLL_INTERVAL` (default `0.5` seconds) is how often the worker sweeps the outbox for due events (this also covers wake-ups that were coalesced or dropped because the wake queue was full).
 
 (External) Connectors are used to sync the status from Tandoor to other services. More info can be found [here](https://docs.tandoor.dev/features/connectors/).
 
+Shopping list create/update/delete events are recorded in the same transaction as the change (transactional outbox), carry a stable event id and a per-space monotonic sequence that defines the delivery order within a space, and are delivered at-least-once with retries. Disabling a connector configuration stops further delivery to it; events that have no enabled connector are marked `skipped`.
+
 ```env
 DISABLE_EXTERNAL_CONNECTORS=0  # Default 0 (false), set to 1 (true) to disable connectors
-EXTERNAL_CONNECTORS_QUEUE_SIZE=100  # Defaults to 100, set to any number >1
+EXTERNAL_CONNECTORS_QUEUE_SIZE=100  # Defaults to 100, wake-up queue size, set to any number >1
+EXTERNAL_CONNECTORS_OUTBOX_MAX_ATTEMPTS=5
+EXTERNAL_CONNECTORS_OUTBOX_BASE_DELAY=1.0
+EXTERNAL_CONNECTORS_OUTBOX_MAX_DELAY=60.0
+EXTERNAL_CONNECTORS_OUTBOX_POLL_INTERVAL=0.5
 ```
 
 ### Debugging/Development settings

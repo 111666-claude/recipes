@@ -478,6 +478,90 @@ class ConnectorConfig(models.Model, PermissionModelMixin):
         ordering = ('pk',)
 
 
+class ConnectorOutboxSequence(models.Model):
+    """
+    Per-space monotonic counter that assigns ``ConnectorOutboxEvent.seq``.
+
+    The sequence is the explainable ordering key for connector delivery inside
+    a space: events of one space are delivered in ascending ``seq`` order.
+    Each space has its own counter, so sequence numbers are independent
+    between spaces and never constrain cross-space delivery.
+    """
+
+    space = models.OneToOneField(Space, on_delete=models.CASCADE, related_name='connector_outbox_sequence')
+    next_seq = models.BigIntegerField(default=1)
+
+    class Meta:
+        ordering = ('space_id',)
+
+    def __str__(self):
+        return f'ConnectorOutboxSequence(space_id={self.space_id}, next_seq={self.next_seq})'
+
+
+class ConnectorOutboxEvent(models.Model):
+    """
+    Durable, recoverable delivery record for one shopping-list entry change.
+
+    One row is created for every create/update/delete of a ShoppingListEntry
+    that reaches the connector pipeline. The row is the source of truth for
+    delivery: unlike the old in-process queue it survives a full wake queue
+    and a process restart.
+
+    * ``event_id`` is the stable identity of the event across retries and
+      restarts (the primary key is only the row identity).
+    * ``seq`` is a per-space monotonic sequence number (see
+      :class:`ConnectorOutboxSequence`) defining the explainable order in
+      which events of a space are delivered.
+    * ``payload`` is a snapshot of the data needed by the connectors, so a
+      delete can still be delivered after the ShoppingListEntry row is gone.
+    * Delivery happens at-least-once with bounded exponential backoff;
+      ``status`` tracks the lifecycle and ``attempts`` counts delivery tries.
+    """
+
+    class Action(models.TextChoices):
+        CREATED = 'created'
+        UPDATED = 'updated'
+        DELETED = 'deleted'
+
+    class Status(models.TextChoices):
+        PENDING = 'pending'        # waiting for its turn / backoff deadline
+        PROCESSING = 'processing'  # claimed by a dispatcher attempt
+        DELIVERED = 'delivered'    # all enabled connectors accepted the event
+        FAILED = 'failed'          # bounded retries exhausted (dead letter)
+        SKIPPED = 'skipped'        # not delivered because no connector is enabled
+
+    event_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    space = models.ForeignKey(Space, on_delete=models.CASCADE, related_name='connector_outbox_events')
+    seq = models.BigIntegerField()
+    action = models.CharField(max_length=16, choices=Action.choices)
+    # The ShoppingListEntry pk is kept for traceability; it may point at a
+    # row that no longer exists (deleted event / cascade).
+    entry_id = models.IntegerField(null=True, blank=True)
+    payload = models.JSONField(default=dict)
+
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True)
+    attempts = models.PositiveIntegerField(default=0)
+    max_attempts = models.PositiveIntegerField(default=5)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default='')
+    delivered_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ('space_id', 'seq')
+        constraints = [
+            models.UniqueConstraint(fields=['space', 'seq'], name='connector_outbox_event_space_seq_uniq'),
+        ]
+        indexes = [
+            models.Index(fields=['status', 'next_attempt_at'], name='connector_outbox_due_idx'),
+        ]
+
+    def __str__(self):
+        return f'ConnectorOutboxEvent({self.event_id}, space={self.space_id}, seq={self.seq}, {self.action}, {self.status})'
+
+
 class UserPreference(models.Model, PermissionModelMixin):
     # Themes
     BOOTSTRAP = 'BOOTSTRAP'

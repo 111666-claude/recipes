@@ -15,6 +15,13 @@ DATABASES = setup_database(  # noqa: F405
 DATABASES['default']['TEST'] = {'SERIALIZE': False}
 DATABASES['default']['CONN_MAX_AGE'] = 0
 
+# The connector outbox tests run a real background dispatcher thread that
+# writes while the test thread records bursts. SQLite serializes writers and
+# the default 5s busy timeout can be too short under xdist/coverage load;
+# wait longer for the lock. PostgreSQL (CI) is unaffected.
+if DATABASES['default']['ENGINE'] == 'django.db.backends.sqlite3':
+    DATABASES['default'].setdefault('OPTIONS', {})['timeout'] = 30
+
 
 UNINSTALL_MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware', 'django.middleware.security.SecurityMiddleware', 'whitenoise.middleware.WhiteNoiseMiddleware',

@@ -756,6 +756,12 @@ ACCOUNT_EMAIL_SUBJECT_PREFIX = os.getenv('ACCOUNT_EMAIL_SUBJECT_PREFIX', '[Tando
 
 DISABLE_EXTERNAL_CONNECTORS = extract_bool('DISABLE_EXTERNAL_CONNECTORS', False)
 EXTERNAL_CONNECTORS_QUEUE_SIZE = int(os.getenv('EXTERNAL_CONNECTORS_QUEUE_SIZE', 100))
+# Durable connector outbox (shopping list change delivery): bounded retry
+# policy and the periodic sweep interval used by the dispatcher worker.
+EXTERNAL_CONNECTORS_OUTBOX_MAX_ATTEMPTS = int(os.getenv('EXTERNAL_CONNECTORS_OUTBOX_MAX_ATTEMPTS', 5))
+EXTERNAL_CONNECTORS_OUTBOX_BASE_DELAY = float(os.getenv('EXTERNAL_CONNECTORS_OUTBOX_BASE_DELAY', 1.0))
+EXTERNAL_CONNECTORS_OUTBOX_MAX_DELAY = float(os.getenv('EXTERNAL_CONNECTORS_OUTBOX_MAX_DELAY', 60.0))
+EXTERNAL_CONNECTORS_OUTBOX_POLL_INTERVAL = float(os.getenv('EXTERNAL_CONNECTORS_OUTBOX_POLL_INTERVAL', 0.5))
 
 mimetypes.add_type("text/javascript", ".js", True)
 mimetypes.add_type("text/javascript", ".mjs", True)

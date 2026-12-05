@@ -53,3 +53,15 @@ Step 1:
     The **Name of Todo List** field expects the full entity ID (for example, `todo.shopping`) rather than only the list name.
 4. ???
 5. Profit
+
+## Delivery reliability
+
+Shopping list changes are delivered through a durable transactional outbox instead of an in-memory-only queue:
+
+- Every create/update/delete is persisted as a delivery record together with (or immediately after) the change, and delivery starts only after the producing transaction commits.
+- Each event keeps a stable id across retries and restarts and has a per-space sequence number; events of one space are delivered in that order (later events wait for the current head), while different spaces are independent.
+- Failed connector calls are retried with bounded exponential backoff up to a configurable attempt limit; events that exhaust the budget are marked `failed` and remain inspectable in the database.
+- A full in-memory wake-up queue or a process restart does not lose events: the worker recovers pending and in-flight records from the database on startup and periodically sweeps for due events.
+- Disabling a connector configuration stops delivery to that connector immediately (pending events for a space without an enabled connector are marked `skipped`); re-enabling resumes delivery of new events.
+
+The Home Assistant adapter keeps its existing request format, item/description formatting, per-action toggles and error handling.
