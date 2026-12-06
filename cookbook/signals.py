@@ -4,15 +4,40 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.postgres.search import SearchVector
 from django.core.cache import caches
-from django.db.models.signals import post_delete, post_save, pre_save
+from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 from django.dispatch import receiver
 from django.utils import translation
 from django_scopes import scopes_disabled
 
 from cookbook.helper.cache_helper import CacheHelper
+from cookbook.helper.filter_subscription_helper import (
+    delete_user_subscriptions,
+    get_filter_search,
+    prune_inaccessible_subscriptions,
+    prune_recipe_book_filters,
+    process_recipe,
+    process_related,
+    process_space_recipes,
+    reprocess_filter,
+)
 from cookbook.helper.unit_conversion_helper import UnitConversionHelper
 from cookbook.managers import DICTIONARY
-from cookbook.models import Food, PropertyType, Recipe, SearchFields, SearchPreference, Step, Unit, UserPreference, UserSpace
+from cookbook.models import (
+    CookLog,
+    CustomFilter,
+    Food,
+    Ingredient,
+    PropertyType,
+    Recipe,
+    RecipeBook,
+    SearchFields,
+    SearchPreference,
+    Step,
+    Unit,
+    UserPreference,
+    UserSpace,
+    ViewLog,
+)
 
 SQLITE = True
 if settings.DATABASES['default']['ENGINE'] == 'django.db.backends.postgresql':
@@ -165,3 +190,124 @@ def invalidate_household_cache_on_save(sender, instance=None, **kwargs):
 def invalidate_household_cache_on_delete(sender, instance=None, **kwargs):
     if instance and instance.household_id:
         caches['default'].delete(f'household_user_ids_{instance.space_id}_{instance.household_id}')
+
+
+# --------------------------------------------------------------------------- #
+# Filter subscription signals
+#
+# Notifications are evaluated from persisted match states, so every path that
+# can change whether a recipe matches an accessible filter must re-evaluate the
+# affected recipes. All handlers are fault tolerant: notification bookkeeping
+# must never break the underlying recipe write.
+# --------------------------------------------------------------------------- #
+
+
+@receiver(pre_save, sender=CustomFilter)
+def capture_filter_expression(sender, instance=None, **kwargs):
+    """Stash whether the filter expression is about to change."""
+    if instance and instance.pk:
+        instance._old_search = get_filter_search(instance.pk)
+    else:
+        instance._old_search = None
+
+
+@receiver(post_save, sender=CustomFilter)
+def custom_filter_changed(sender, instance=None, created=False, **kwargs):
+    if not instance or created:
+        return
+    if getattr(instance, '_old_search', None) not in (None, instance.search):
+        reprocess_filter(instance)
+
+
+@receiver(m2m_changed, sender=CustomFilter.shared.through)
+def custom_filter_sharing_changed(sender, instance=None, action=None, **kwargs):
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        prune_inaccessible_subscriptions(instance)
+
+
+@receiver(post_save, sender=Recipe)
+@skip_signal
+def recipe_subscription_update(sender, instance=None, created=False, **kwargs):
+    if instance:
+        process_recipe(instance, is_new_recipe=created)
+
+
+@receiver(post_save, sender=Ingredient)
+def ingredient_subscription_update(sender, instance=None, created=False, **kwargs):
+    process_related(Ingredient, instance)
+
+
+@receiver(post_delete, sender=Ingredient)
+def ingredient_subscription_delete(sender, instance=None, **kwargs):
+    process_related(Ingredient, instance)
+
+
+@receiver(post_save, sender=Step)
+@skip_signal
+def step_subscription_update(sender, instance=None, created=False, **kwargs):
+    process_related(Step, instance)
+
+
+@receiver(post_delete, sender=Step)
+def step_subscription_delete(sender, instance=None, **kwargs):
+    process_related(Step, instance)
+
+
+@receiver(m2m_changed, sender=Recipe.keywords.through)
+def recipe_keywords_subscription_update(sender, instance=None, action=None, **kwargs):
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        process_recipe(instance)
+
+
+@receiver(m2m_changed, sender=Recipe.shared.through)
+def recipe_shared_subscription_update(sender, instance=None, action=None, **kwargs):
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        process_recipe(instance)
+
+
+@receiver(m2m_changed, sender=Step.ingredients.through)
+def step_ingredients_subscription_update(sender, instance=None, action=None, **kwargs):
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        process_related(Step, instance)
+
+
+@receiver(post_save, sender=CookLog)
+def cook_log_subscription_update(sender, instance=None, created=False, **kwargs):
+    process_related(CookLog, instance)
+
+
+@receiver(post_delete, sender=CookLog)
+def cook_log_subscription_delete(sender, instance=None, **kwargs):
+    process_related(CookLog, instance)
+
+
+@receiver(post_save, sender=ViewLog)
+def view_log_subscription_update(sender, instance=None, created=False, **kwargs):
+    process_related(ViewLog, instance)
+
+
+@receiver(post_delete, sender=ViewLog)
+def view_log_subscription_delete(sender, instance=None, **kwargs):
+    process_related(ViewLog, instance)
+
+
+@receiver(post_delete, sender=UserSpace)
+def userspace_subscription_delete(sender, instance=None, **kwargs):
+    if not instance:
+        return
+    # leaving a space revokes every subscription and its derived state
+    delete_user_subscriptions(instance.user, instance.space)
+
+
+@receiver(m2m_changed, sender=UserSpace.groups.through)
+def userspace_groups_subscription_update(sender, instance=None, action=None, **kwargs):
+    """Group membership changes alter recipe visibility."""
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        process_space_recipes(instance.space_id)
+
+
+@receiver(m2m_changed, sender=RecipeBook.shared.through)
+def recipe_book_sharing_subscription_update(sender, instance=None, action=None, **kwargs):
+    """Recipe book sharing can grant or revoke access to its CustomFilter."""
+    if instance and action in ('post_add', 'post_remove', 'post_clear'):
+        prune_recipe_book_filters(instance)

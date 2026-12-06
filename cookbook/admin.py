@@ -12,7 +12,8 @@ from allauth.account.decorators import secure_admin_login
 
 from cookbook.managers import DICTIONARY
 
-from .models import (BookmarkletImport, Comment, CookLog, CustomFilter, Food, ImportLog, Ingredient, InviteLink,
+from .models import (BookmarkletImport, Comment, CookLog, CustomFilter, FilterMatchState, FilterNotification,
+                     FilterSubscription, Food, ImportLog, Ingredient, InviteLink,
                      Keyword, MealPlan, MealType, NutritionInformation, Property, PropertyType,
                      Recipe, RecipeBook, RecipeBookEntry, RecipeImport, SearchPreference, ShareLink,
                      ShoppingListEntry, ShoppingListRecipe, Space, Step, Storage,
@@ -129,6 +130,25 @@ class CustomFilterAdmin(admin.ModelAdmin):
 
 
 admin.site.register(CustomFilter, CustomFilterAdmin)
+
+
+@admin.register(FilterSubscription)
+class FilterSubscriptionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'custom_filter', 'space', 'created_at')
+    list_filter = ('space',)
+    search_fields = ('user__username', 'custom_filter__name')
+
+
+@admin.register(FilterMatchState)
+class FilterMatchStateAdmin(admin.ModelAdmin):
+    list_display = ('id', 'subscription', 'recipe', 'matched', 'updated_at')
+    list_filter = ('matched', 'space')
+
+
+@admin.register(FilterNotification)
+class FilterNotificationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'subscription', 'recipe', 'is_read', 'created_at', 'read_at')
+    list_filter = ('is_read', 'space')
 
 
 class SyncAdmin(admin.ModelAdmin):

@@ -1748,3 +1748,79 @@ class CustomFilter(models.Model, PermissionModelMixin):
             models.UniqueConstraint(fields=['space', 'name'], name='cf_unique_name_per_space')
         ]
         ordering = ('pk',)
+
+
+class FilterSubscription(models.Model, PermissionModelMixin):
+    """A user's subscription to a RECIPE CustomFilter they are allowed to access.
+
+    Notifications are only generated on the false -> true matching edge of a
+    recipe against the subscribed filter (see FilterMatchState /
+    FilterNotification and cookbook.helper.filter_subscription_helper).
+    """
+
+    custom_filter = models.ForeignKey(CustomFilter, on_delete=models.CASCADE, related_name='subscriptions')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='filter_subscriptions')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = ScopedManager(space='space')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['custom_filter', 'user'], name='fs_unique_per_user')
+        ]
+        ordering = ('pk',)
+
+
+class FilterMatchState(models.Model, PermissionModelMixin):
+    """Last evaluated match state of one recipe for one filter subscription.
+
+    A missing row means the recipe has never been evaluated while the
+    subscription existed; its first evaluation is treated as a baseline and
+    never notifies.
+    """
+
+    subscription = models.ForeignKey(FilterSubscription, on_delete=models.CASCADE, related_name='match_states')
+    recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE, related_name='filter_match_states')
+    matched = models.BooleanField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ScopedManager(space='space')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['subscription', 'recipe'], name='fms_unique_per_subscription_recipe')
+        ]
+        indexes = [models.Index(fields=['subscription', 'matched'])]
+        ordering = ('pk',)
+
+
+class FilterNotification(models.Model, PermissionModelMixin):
+    """A single false -> true match edge delivered to a subscriber.
+
+    ``is_read`` flips to True when the user dismisses the notification or when
+    the match ceases to be visible/matching. The partial unique constraint
+    makes notification creation idempotent: retries or duplicate events can
+    never produce a second unread notification for the same pair.
+    """
+
+    subscription = models.ForeignKey(FilterSubscription, on_delete=models.CASCADE, related_name='notifications')
+    recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE, related_name='filter_notifications')
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+
+    objects = ScopedManager(space='space')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['subscription', 'recipe'],
+                condition=Q(is_read=False),
+                name='fn_one_unread_per_subscription_recipe',
+            )
+        ]
+        indexes = [models.Index(fields=['subscription', 'is_read'])]
+        ordering = ('-created_at',)

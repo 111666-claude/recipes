@@ -35,7 +35,7 @@ from cookbook.helper.property_helper import FoodPropertyHelper
 from cookbook.helper.shopping_helper import RecipeShoppingEditor
 from cookbook.helper.unit_conversion_helper import UnitConversionHelper
 from cookbook.models import (Automation, BookmarkletImport, Comment, CookLog, CustomFilter,
-                             ExportLog, Food, FoodInheritField, ImportLog, Ingredient, InviteLink,
+                             ExportLog, FilterNotification, FilterSubscription, Food, FoodInheritField, ImportLog, Ingredient, InviteLink,
                              Keyword, MealPlan, MealType, NutritionInformation, Property,
                              PropertyType, Recipe, RecipeBook, RecipeBookEntry, RecipeImport,
                              ShareLink, ShoppingListEntry, ShoppingListRecipe, Space,
@@ -1552,6 +1552,41 @@ class CustomFilterSerializer(SpacedModelSerializer, WritableNestedModelSerialize
         model = CustomFilter
         fields = ('id', 'name', 'search', 'shared', 'created_by')
         read_only_fields = ('created_by',)
+
+
+class FilterSubscriptionSerializer(SpacedModelSerializer):
+    custom_filter_id = ScopedPrimaryKeyRelatedField(
+        model=CustomFilter,
+        source='custom_filter',
+    )
+
+    def validate_custom_filter_id(self, value):
+        from cookbook.helper.filter_subscription_helper import user_can_access_filter
+        request = self.context.get('request')
+        if value.type != CustomFilter.RECIPE:
+            raise ValidationError(_('Only recipe filters can be subscribed to.'))
+        if not user_can_access_filter(request.user, value):
+            raise ValidationError(_('You cannot subscribe to a filter you do not have access to.'))
+        return value
+
+    def create(self, validated_data):
+        validated_data['user'] = self.context['request'].user
+        return super().create(validated_data)
+
+    class Meta:
+        model = FilterSubscription
+        fields = ('id', 'custom_filter_id', 'user', 'created_at')
+        read_only_fields = ('user', 'created_at')
+
+
+class FilterNotificationSerializer(SpacedModelSerializer):
+    recipe_name = serializers.CharField(source='recipe.name', read_only=True)
+    subscription_id = serializers.IntegerField(source='subscription.id', read_only=True)
+
+    class Meta:
+        model = FilterNotification
+        fields = ('id', 'subscription_id', 'recipe', 'recipe_name', 'is_read', 'created_at', 'read_at')
+        read_only_fields = ('recipe', 'created_at', 'read_at')
 
 
 class RecipeBookSerializer(SpacedModelSerializer, WritableNestedModelSerializer):

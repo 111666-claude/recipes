@@ -27,7 +27,8 @@ from django.contrib.postgres.search import TrigramSimilarity
 from django.core.cache import caches
 from django.core.exceptions import FieldError, ValidationError
 from django.core.files import File
-from django.db import DEFAULT_DB_ALIAS
+from django.db import DEFAULT_DB_ALIAS, transaction
+from django.db import IntegrityError
 from django.db.models import Case, Count, Exists, OuterRef, ProtectedError, Q, Subquery, Value, When, QuerySet
 from django.db.models import Prefetch
 from django.db.models.fields import BooleanField
@@ -53,7 +54,7 @@ from requests.exceptions import MissingSchema
 from rest_framework import decorators, status, viewsets
 from rest_framework import mixins
 from rest_framework.authtoken.views import ObtainAuthToken
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import MultiPartParser
@@ -87,6 +88,7 @@ from cookbook.helper.recipe_search import RecipeSearch
 from cookbook.helper.recipe_url_import import clean_dict, get_from_youtube_scraper, get_images_from_soup
 from cookbook.helper.shopping_helper import RecipeShoppingEditor
 from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, CookLog, CustomFilter, ExportLog, Food,
+                             FilterNotification, FilterSubscription,
                              FoodInheritField, FoodProperty, ImportLog, Ingredient,
                              InviteLink, Keyword, MealPlan, MealType, Property, PropertyType, Recipe, RecipeBook,
                              RecipeBookEntry, ShareLink, ShoppingListEntry,
@@ -101,6 +103,7 @@ from cookbook.provider.nextcloud import Nextcloud
 from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, AutoMealPlanSerializer,
                                  BookmarkletImportListSerializer, BookmarkletImportSerializer,
                                  CookLogSerializer, CustomFilterSerializer,
+                                 FilterNotificationSerializer, FilterSubscriptionSerializer,
                                  ExportLogSerializer, FoodInheritFieldSerializer, FoodSerializer,
                                  FoodShoppingUpdateSerializer, FoodSimpleSerializer, GroupSerializer,
                                  ImportLogSerializer, IngredientSerializer, IngredientSimpleSerializer,
@@ -2626,6 +2629,69 @@ class CustomFilterViewSet(LoggingMixin, StandardFilterModelViewSet):
         self.queryset = self.queryset.filter(Q(created_by=self.request.user) | Q(shared=self.request.user)).filter(
             space=self.request.space).distinct()
         return super().get_queryset()
+
+
+class FilterSubscriptionViewSet(LoggingMixin, viewsets.ModelViewSet):
+    """Subscriptions of the requesting user to accessible RECIPE CustomFilters."""
+
+    queryset = FilterSubscription.objects
+    serializer_class = FilterSubscriptionSerializer
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+    http_method_names = ['get', 'post', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        return self.queryset.filter(
+            user=self.request.user, space=self.request.space
+        ).select_related('custom_filter')
+
+    def perform_create(self, serializer):
+        from cookbook.helper.filter_subscription_helper import reprocess_subscription
+        with transaction.atomic():
+            subscription = serializer.save()
+            # baseline backfill: existing matches are stored but not notified
+            reprocess_subscription(subscription)
+
+    def create(self, request, *args, **kwargs):
+        try:
+            return super().create(request, *args, **kwargs)
+        except IntegrityError:
+            return Response(
+                {'custom_filter_id': [_('You are already subscribed to this filter.')]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+
+class FilterNotificationViewSet(LoggingMixin, viewsets.ModelViewSet):
+    """Notifications of newly matching recipes for the user's subscriptions."""
+
+    queryset = FilterNotification.objects
+    serializer_class = FilterNotificationSerializer
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        qs = self.queryset.filter(
+            subscription__user=self.request.user, space=self.request.space
+        ).select_related('recipe', 'subscription')
+        unread = str2bool(self.request.query_params.get('unread', False))
+        if unread:
+            qs = qs.filter(is_read=False)
+        return qs
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        if serializer.validated_data.get('is_read') and not instance.is_read:
+            serializer.validated_data['read_at'] = timezone.now()
+        serializer.save()
+
+    @action(detail=False, methods=['post'], url_path='mark-all-read')
+    def mark_all_read(self, request):
+        updated = self.get_queryset().filter(is_read=False).update(
+            is_read=True, read_at=timezone.now()
+        )
+        return Response({'updated': updated})
 
 
 class AccessTokenViewSet(LoggingMixin, viewsets.ModelViewSet):
