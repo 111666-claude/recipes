@@ -74,6 +74,7 @@ from cookbook.helper.ai_helper import can_perform_ai_request, AiCallbackHandler,
 from cookbook.helper.batch_edit_helper import add_to_relation, remove_from_relation, remove_all_from_relation, set_relation
 from cookbook.helper.image_processing import handle_image
 from cookbook.helper.ingredient_parser import IngredientParser
+from cookbook.helper.inventory_threshold_helper import evaluate_location_thresholds
 from cookbook.helper.open_data_importer import OpenDataImporter
 from cookbook.helper.permission_helper import (CustomIsAdmin, CustomIsOwner, CustomIsOwnerReadOnly, CustomIsShared,
                                                CustomIsSpaceOwner, CustomIsUser, CustomIsGuest,
@@ -93,7 +94,7 @@ from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, Coo
                              ShoppingListRecipe, Space, Step, Storage, Supermarket, SupermarketCategory,
                              SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, RecipeImport, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
-                             InventoryLocation, InventoryEntry, InventoryLog, Household
+                             InventoryLocation, InventoryEntry, InventoryLog, InventoryThreshold, InventoryAlert, Household
                              )
 from cookbook.provider.dropbox import Dropbox
 from cookbook.provider.local import Local
@@ -113,6 +114,7 @@ from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, Au
                                  ShoppingListEntrySerializer, ShoppingListRecipeSerializer, SpaceSerializer,
                                  StepSerializer, StorageSerializer,
                                  InventoryLocationSerializer, InventoryEntrySerializer, InventoryLogSerializer,
+                                 InventoryThresholdSerializer, InventoryAlertSerializer,
                                  SupermarketCategoryRelationSerializer, SupermarketCategorySerializer,
                                  SupermarketSerializer, SyncLogSerializer, SyncSerializer,
                                  UnitConversionSerializer, UnitSerializer, UserFileSerializer, UserPreferenceSerializer,
@@ -899,6 +901,13 @@ class InventoryEntryViewSet(LoggingMixin, viewsets.ModelViewSet, DeleteRelationM
         queryset = queryset.order_by('expires')
         return queryset
 
+    def perform_destroy(self, instance):
+        location = instance.inventory_location
+        food = instance.food
+        user = self.request.user
+        super().perform_destroy(instance)
+        evaluate_location_thresholds(location, user=user, food=food)
+
 
 @extend_schema_view(list=extend_schema(parameters=[
     OpenApiParameter(name='food_id', description=_('Returns all entries with the given food id'), type=int),
@@ -918,6 +927,75 @@ class InventoryLogViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
 
         if food_id := self.request.query_params.get('food_id'):
             queryset = queryset.filter(entry__food_id=food_id)
+
+        return queryset.order_by('-created_at')
+
+
+class InventoryThresholdViewSet(LoggingMixin, viewsets.ModelViewSet, DeleteRelationMixing):
+    queryset = InventoryThreshold.objects
+    serializer_class = InventoryThresholdSerializer
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+
+    def _get_household_id(self):
+        user_space = getattr(self.request, 'user_space', None)
+        return user_space.household_id if user_space else None
+
+    def get_queryset(self):
+        # thresholds of other households (no write access to their locations) are not visible at all
+        queryset = self.queryset.filter(space=self.request.space)
+        household_id = self._get_household_id()
+        if household_id:
+            queryset = queryset.filter(inventory_location__household_id=household_id)
+        else:
+            queryset = queryset.none()
+
+        if inventory_location_id := self.request.query_params.get('inventory_location_id'):
+            queryset = queryset.filter(inventory_location_id=inventory_location_id)
+        if food_id := self.request.query_params.get('food_id'):
+            queryset = queryset.filter(food_id=food_id)
+
+        return queryset
+
+    def perform_destroy(self, instance):
+        # open alerts stay unresolved otherwise they would reference a missing threshold forever
+        instance.alerts.filter(resolved=False).update(resolved=True, resolved_at=timezone.now())
+        super().perform_destroy(instance)
+
+
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter(name='inventory_location_id', description=_('Returns all alerts for the given inventory location id'), type=int),
+    OpenApiParameter(name='food_id', description=_('Returns all alerts for the given food id'), type=int),
+    OpenApiParameter(name='open', description=_('Defaults to true returning only unresolved alerts; set to 0 to also include resolved alerts.'), type=bool),
+]))
+class InventoryAlertViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = InventoryAlert.objects
+    serializer_class = InventoryAlertSerializer
+    permission_classes = [CustomIsUser & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+
+    def _get_household_id(self):
+        user_space = getattr(self.request, 'user_space', None)
+        return user_space.household_id if user_space else None
+
+    def get_queryset(self):
+        # only the household owning the location receives its low stock alerts
+        queryset = self.queryset.filter(space=self.request.space)
+        household_id = self._get_household_id()
+        if household_id:
+            queryset = queryset.filter(household_id=household_id)
+        else:
+            queryset = queryset.none()
+
+        open_param = self.request.query_params.get('open')
+        if open_param is None or str2bool(open_param):
+            # default and open=1/true only return unresolved alerts; open=0 returns all alerts
+            queryset = queryset.filter(resolved=False)
+
+        if inventory_location_id := self.request.query_params.get('inventory_location_id'):
+            queryset = queryset.filter(inventory_location_id=inventory_location_id)
+        if food_id := self.request.query_params.get('food_id'):
+            queryset = queryset.filter(food_id=food_id)
 
         return queryset.order_by('-created_at')
 

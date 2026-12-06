@@ -29,6 +29,7 @@ from cookbook.helper.CustomStorageClass import CachedS3Boto3Storage
 from cookbook.helper.HelperFunctions import str2bool
 from cookbook.helper.ai_helper import get_monthly_token_usage
 from cookbook.helper.image_processing import is_file_type_allowed
+from cookbook.helper.inventory_threshold_helper import evaluate_threshold, evaluate_location_thresholds
 from cookbook.helper.permission_helper import above_space_limit, create_space_for_user, get_household_user_ids, CustomRecipePermission, has_meal_plan_permission, \
     has_recipe_permission, has_group_permission
 from cookbook.helper.property_helper import FoodPropertyHelper
@@ -42,7 +43,7 @@ from cookbook.models import (Automation, BookmarkletImport, Comment, CookLog, Cu
                              Step, Storage, Supermarket, SupermarketCategory,
                              SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, ConnectorConfig, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
-                             InventoryLocation, InventoryEntry, InventoryLog, Household)
+                             InventoryLocation, InventoryEntry, InventoryLog, InventoryThreshold, InventoryAlert, Household)
 from cookbook.templatetags.custom_tags import markdown
 from recipes.settings import AWS_ENABLED, MEDIA_URL, EMAIL_HOST
 
@@ -2078,11 +2079,14 @@ class InventoryEntrySerializer(SpacedModelSerializer, WritableNestedModelSeriali
             new_inventory_location=instance.inventory_location,
         )
 
+        evaluate_location_thresholds(instance.inventory_location, user=instance.created_by, food=instance.food)
+
         return instance
 
     def update(self, instance, validated_data):
         old_amount = instance.amount
         old_inventory_location = instance.inventory_location
+        old_food = instance.food
 
         instance = super().update(instance, validated_data)
 
@@ -2097,6 +2101,17 @@ class InventoryEntrySerializer(SpacedModelSerializer, WritableNestedModelSeriali
                 old_inventory_location=old_inventory_location,
                 new_inventory_location=instance.inventory_location,
             )
+
+        # a move changes the available amount on both the old and the new location
+        if old_inventory_location != instance.inventory_location:
+            evaluate_location_thresholds(old_inventory_location, user=self.context['request'].user, food=old_food)
+            evaluate_location_thresholds(instance.inventory_location, user=self.context['request'].user)
+        elif old_food != instance.food:
+            # food change affects thresholds of both the old and the new food
+            evaluate_location_thresholds(instance.inventory_location, user=self.context['request'].user, food=old_food)
+            evaluate_location_thresholds(instance.inventory_location, user=self.context['request'].user, food=instance.food)
+        else:
+            evaluate_location_thresholds(instance.inventory_location, user=self.context['request'].user, food=instance.food)
 
         return instance
 
@@ -2123,6 +2138,118 @@ class InventoryLogSerializer(SpacedModelSerializer):
     class Meta:
         model = InventoryLog
         fields = ('id', 'entry', 'booking_type', 'old_amount', 'new_amount', 'old_inventory_location', 'new_inventory_location', 'note', 'created_at')
+
+
+class InventoryThresholdSerializer(SpacedModelSerializer, WritableNestedModelSerializer):
+    # presence and space/household ownership are validated explicitly in validate()
+    # because the nested serializer silently strips objects from other spaces
+    inventory_location = InventoryLocationSerializer(required=False)
+    food = FoodSerializer()
+    unit = UnitSerializer()
+    household_id = serializers.SerializerMethodField('get_household_id')
+    is_below_threshold = serializers.SerializerMethodField('get_is_below_threshold')
+
+    def get_household_id(self, obj):
+        return obj.inventory_location.household_id
+
+    def get_is_below_threshold(self, obj):
+        return obj.alerts.filter(resolved=False).exists()
+
+    def to_internal_value(self, data):
+        # an inventory location from another space must be treated as absent
+        # before the nested serializer raises its own required-field error
+        if isinstance(data, dict) and 'inventory_location' in data:
+            raw_location = data['inventory_location']
+            location_id = raw_location if isinstance(raw_location, int) else (
+                raw_location.get('id') if isinstance(raw_location, dict) else None)
+            if location_id is not None and not InventoryLocation.objects.filter(
+                id=location_id, space=self.context['request'].space
+            ).exists():
+                data = data.copy()
+                del data['inventory_location']
+        return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        request = self.context['request']
+        user_space = getattr(request, 'user_space', None)
+        if user_space is None or user_space.household_id is None:
+            raise ValidationError(_('You need to be part of a household to configure inventory thresholds.'))
+
+        # the nested serializer strips the read-only id, so read the raw payload
+        # to identify the targeted inventory location
+        raw_location = self.initial_data.get('inventory_location')
+        if isinstance(raw_location, int):
+            location_id = raw_location
+        elif isinstance(raw_location, dict):
+            location_id = raw_location.get('id')
+        else:
+            location_id = None
+
+        if location_id is None and self.instance is None:
+            raise ValidationError({'inventory_location': _('This field is required.')})
+
+        # a nested location from another space is silently dropped by the scoped
+        # nested serializer; surface that explicitly instead of a generic required error
+        if location_id is not None and 'inventory_location' not in attrs:
+            raise ValidationError({'inventory_location': _('Inventory location not found in this space.')})
+
+        if location_id is not None:
+            location = InventoryLocation.objects.filter(id=location_id, space=request.space).first()
+            if location is None:
+                raise ValidationError({'inventory_location': _('Inventory location not found in this space.')})
+            if location.household_id != user_space.household_id:
+                raise ValidationError({'inventory_location': _('You can only configure thresholds for inventory locations of your own household.')})
+
+            # nested serializers strip the read-only id, resolve the food from the raw payload
+            raw_food = self.initial_data.get('food')
+            food_id = raw_food if isinstance(raw_food, int) else (raw_food.get('id') if isinstance(raw_food, dict) else None)
+            if food_id is not None:
+                duplicate = InventoryThreshold.objects.filter(
+                    space=request.space, inventory_location_id=location_id, food_id=food_id,
+                ).exclude(pk=getattr(self.instance, 'pk', None)).exists()
+                if duplicate:
+                    raise ValidationError(_('A threshold for this food already exists at this inventory location.'))
+        return attrs
+
+    def validate_amount(self, amount):
+        if amount <= 0:
+            raise ValidationError(_('Threshold amount must be greater than zero.'))
+        return amount
+
+    def create(self, validated_data):
+        validated_data['created_by'] = self.context['request'].user
+        validated_data['space'] = self.context['request'].space
+        instance = super().create(validated_data)
+        evaluate_threshold(instance, user=instance.created_by)
+        return instance
+
+    def update(self, instance, validated_data):
+        instance = super().update(instance, validated_data)
+        evaluate_threshold(instance, user=self.context['request'].user)
+        return instance
+
+    class Meta:
+        model = InventoryThreshold
+        fields = (
+            'id', 'inventory_location', 'food', 'unit', 'amount',
+            'household_id', 'is_below_threshold', 'created_by', 'created_at', 'updated_at',
+        )
+        read_only_fields = ('id', 'created_by', 'created_at', 'updated_at')
+
+
+class InventoryAlertSerializer(SpacedModelSerializer):
+    threshold = InventoryThresholdSerializer(read_only=True)
+    inventory_location = InventoryLocationSerializer(read_only=True)
+    food = FoodSerializer(read_only=True)
+
+    class Meta:
+        model = InventoryAlert
+        fields = (
+            'id', 'threshold', 'inventory_location', 'food',
+            'available_amount', 'threshold_amount', 'resolved', 'resolved_at',
+            'created_by', 'created_at', 'updated_at',
+        )
+        read_only_fields = fields
 
 
 class InviteLinkSerializer(WritableNestedModelSerializer):

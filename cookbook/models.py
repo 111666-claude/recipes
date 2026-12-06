@@ -1430,6 +1430,68 @@ class InventoryLog(models.Model, PermissionModelMixin):
         ordering = ('created_at',)
 
 
+class InventoryThreshold(models.Model, PermissionModelMixin):
+    """
+    Low stock threshold for one food at one inventory location.
+    Only unexpired inventory entries whose amount can be converted into the
+    threshold unit are counted towards the available amount. An alert is
+    raised the first time the available amount drops below the threshold and
+    is only re-armed once it rises above the threshold again.
+    """
+    inventory_location = models.ForeignKey(InventoryLocation, on_delete=models.CASCADE, related_name='thresholds')
+    food = models.ForeignKey(Food, on_delete=models.CASCADE, related_name='inventory_thresholds')
+    amount = models.DecimalField(decimal_places=16, max_digits=32)
+    unit = models.ForeignKey(Unit, on_delete=models.PROTECT, related_name='inventory_thresholds')
+
+    created_by = models.ForeignKey(User, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    objects = ScopedManager(space='space')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['space', 'inventory_location', 'food'], name='inventory_threshold_unique_per_location_food'),
+        ]
+        ordering = ('id',)
+
+
+class InventoryAlert(models.Model, PermissionModelMixin):
+    """
+    A single low stock alert for an InventoryThreshold. A new row is only
+    created while no unresolved alert exists for the threshold, so repeated
+    saves do not spam alerts. The alert is resolved (re-arming the threshold)
+    once the available amount rises above the threshold again.
+    """
+    threshold = models.ForeignKey(InventoryThreshold, on_delete=models.CASCADE, related_name='alerts')
+    inventory_location = models.ForeignKey(InventoryLocation, on_delete=models.CASCADE, related_name='inventory_alerts')
+    food = models.ForeignKey(Food, on_delete=models.CASCADE, related_name='inventory_alerts')
+    household = models.ForeignKey(Household, on_delete=models.CASCADE, related_name='inventory_alerts')
+
+    available_amount = models.DecimalField(default=0, decimal_places=16, max_digits=32)
+    threshold_amount = models.DecimalField(default=0, decimal_places=16, max_digits=32)
+    resolved = models.BooleanField(default=False)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    created_by = models.ForeignKey(User, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    objects = ScopedManager(space='space')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['threshold'],
+                condition=Q(resolved=False),
+                name='inventory_alert_single_open_per_threshold',
+            ),
+        ]
+        ordering = ('-created_at',)
+
+
 class ShareLink(ExportModelOperationsMixin('share_link'), models.Model, PermissionModelMixin):
     recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE)
     uuid = models.UUIDField(default=uuid.uuid4)
