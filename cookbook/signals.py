@@ -4,6 +4,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.postgres.search import SearchVector
 from django.core.cache import caches
+from django.db.models import F
 from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 from django.utils import translation
@@ -12,7 +13,8 @@ from django_scopes import scopes_disabled
 from cookbook.helper.cache_helper import CacheHelper
 from cookbook.helper.unit_conversion_helper import UnitConversionHelper
 from cookbook.managers import DICTIONARY
-from cookbook.models import Food, PropertyType, Recipe, SearchFields, SearchPreference, Step, Unit, UserPreference, UserSpace
+from cookbook.models import (Food, PropertyType, Recipe, RecipeBook, RecipeBookEntry, SearchFields, SearchPreference,
+                             Step, Unit, UserPreference, UserSpace)
 
 SQLITE = True
 if settings.DATABASES['default']['ENGINE'] == 'django.db.backends.postgresql':
@@ -46,6 +48,23 @@ def create_search_preference(sender, instance=None, created=False, **kwargs):
             instance.unaccent.add(SearchFields.objects.get(name='Name'))
             instance.icontains.add(SearchFields.objects.get(name='Name'))
             instance.trigram.add(SearchFields.objects.get(name='Name'))
+
+
+@receiver(post_save, sender=RecipeBookEntry)
+@receiver(post_delete, sender=RecipeBookEntry)
+def bump_recipe_book_order_version(sender, instance=None, **kwargs):
+    """Bump the book's ordering version when its entry membership changes.
+
+    The version is the optimistic-concurrency token used by the versioned
+    whole-book reorder endpoint. Membership changes (entry added/removed via
+    the API, admin or import) invalidate order snapshots clients may hold, so
+    stale reorder submissions are rejected. Bulk order updates performed by the
+    reorder service use QuerySet.update and do not emit these signals; the
+    service bumps the version itself exactly once.
+    """
+    if instance is None or not getattr(instance, 'book_id', None):
+        return
+    RecipeBook.objects.filter(pk=instance.book_id).update(version=F('version') + 1)
 
 
 @receiver(post_save, sender=Recipe)

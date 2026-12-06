@@ -1209,6 +1209,11 @@ class RecipeBook(ExportModelOperationsMixin('book'), models.Model, PermissionMod
     created_by = models.ForeignKey(User, on_delete=models.CASCADE)
     filter = models.ForeignKey('cookbook.CustomFilter', null=True, blank=True, on_delete=models.SET_NULL)
     order = models.IntegerField(default=0)
+    # Optimistic concurrency version for the manual ordering of this book's
+    # entries. Every successful whole-book reorder increments it (entry
+    # add/remove also bumps it via signals); reorder requests must echo the
+    # version their displayed order was based on or they are rejected as stale.
+    version = models.PositiveIntegerField(default=1)
 
     space = models.ForeignKey(Space, on_delete=models.CASCADE)
     objects = ScopedManager(space='space')
@@ -1224,6 +1229,10 @@ class RecipeBook(ExportModelOperationsMixin('book'), models.Model, PermissionMod
 class RecipeBookEntry(ExportModelOperationsMixin('book_entry'), models.Model, PermissionModelMixin):
     recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE)
     book = models.ForeignKey(RecipeBook, on_delete=models.CASCADE)
+    # Explicit manual position of the entry inside its book. Lower values
+    # are shown first; the versioned whole-book reorder endpoint is the only
+    # supported way to replace the complete ordering.
+    order = models.IntegerField(default=0, db_index=True)
 
     objects = ScopedManager(space='book__space')
 
@@ -1241,7 +1250,7 @@ class RecipeBookEntry(ExportModelOperationsMixin('book_entry'), models.Model, Pe
             return None
 
     class Meta:
-        ordering = ('pk',)
+        ordering = ('order', 'pk')
         constraints = [
             models.UniqueConstraint(fields=['recipe', 'book'], name='rbe_unique_name_per_space')
         ]

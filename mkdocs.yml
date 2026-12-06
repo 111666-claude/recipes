@@ -42,6 +42,7 @@ nav:
       - Manual: install/manual.md
       - Other setups: install/other.md
   - Features:
+      - Recipe Books: features/recipe_books.md
       - Templating: features/templating.md
       - Shopping: features/shopping.md
       - Authentication: features/authentication.md

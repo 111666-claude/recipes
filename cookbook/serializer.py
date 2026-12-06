@@ -1598,13 +1598,16 @@ class RecipeBookSerializer(SpacedModelSerializer, WritableNestedModelSerializer)
 
     class Meta:
         model = RecipeBook
-        fields = ('id', 'name', 'description', 'shared', 'created_by', 'filter', 'filter_id', 'order')
-        read_only_fields = ('created_by',)
+        fields = ('id', 'name', 'description', 'shared', 'created_by', 'filter', 'filter_id', 'order', 'version')
+        read_only_fields = ('created_by', 'version')
 
 
 class RecipeBookEntrySerializer(serializers.ModelSerializer):
     book_content = serializers.SerializerMethodField(method_name='get_book_content', read_only=True)
     recipe_content = serializers.SerializerMethodField(method_name='get_recipe_content', read_only=True)
+    # Manual position inside the book; ordering is changed exclusively through
+    # the versioned whole-book reorder endpoint, so this is read-only here.
+    order = serializers.IntegerField(read_only=True)
 
     @extend_schema_field(RecipeBookSerializer)
     def get_book_content(self, obj):
@@ -1628,12 +1631,21 @@ class RecipeBookEntrySerializer(serializers.ModelSerializer):
         if not crp.has_object_permission(self.context['request'], None, recipe):
             raise NotFound(detail=None, code=None)
 
-        obj, created = RecipeBookEntry.objects.get_or_create(book=book, recipe=recipe)
+        from cookbook.helper.book_ordering import next_entry_order
+
+        obj, created = RecipeBookEntry.objects.get_or_create(
+            book=book,
+            recipe=recipe,
+            defaults={'order': next_entry_order(book)},
+        )
         return obj
 
     def update(self, instance, validated_data):
-        book = validated_data['book']
-        recipe = validated_data['recipe']
+        # PATCH requests may only change the recipe (e.g. the existing
+        # test_update flow sends just {'recipe': ...}); fall back to the
+        # instance relations for the authorization checks.
+        book = validated_data.get('book', instance.book)
+        recipe = validated_data.get('recipe', instance.recipe)
         if not book.get_owner() == self.context['request'].user and not self.context['request'].user in book.get_shared():
             raise NotFound(detail=None, code=None)
 
@@ -1645,7 +1657,53 @@ class RecipeBookEntrySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = RecipeBookEntry
-        fields = ('id', 'book', 'book_content', 'recipe', 'recipe_content',)
+        fields = ('id', 'book', 'order', 'book_content', 'recipe', 'recipe_content',)
+
+
+class RecipeBookReorderSerializer(serializers.Serializer):
+    """Validation for a versioned whole-book reorder.
+
+    Canonical payload::
+
+        {"version": 1, "entries": [entry_id_1, entry_id_2, ...]}
+
+    The ``entries`` list must contain every currently sortable entry of the
+    target book exactly once, in the desired new order. ``order_version`` and
+    ``entry_ids`` are accepted as alternative field names for compatibility.
+    """
+
+    version = serializers.IntegerField(min_value=0, required=False)
+    order_version = serializers.IntegerField(min_value=0, required=False)
+    entries = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+    entry_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+    ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+    order = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+
+    def validate(self, attrs):
+        version = attrs.get('version', attrs.get('order_version'))
+        if version is None:
+            raise ValidationError({'version': _('This field is required.')})
+
+        entry_ids = attrs.get('entries')
+        if entry_ids is None:
+            entry_ids = attrs.get('entry_ids', attrs.get('ids', attrs.get('order')))
+        if entry_ids is None:
+            raise ValidationError({'entries': _('This field is required and must be a list of recipe-book-entry ids.')})
+
+        # Reject booleans (subclass of int) and non-positive ids early; the
+        # exact-cover/cross-book rules are enforced by the ordering service.
+        for entry_id in entry_ids:
+            if isinstance(entry_id, bool) or entry_id < 1:
+                raise ValidationError({'entries': _('Entry ids must be positive integers.')})
+
+        return {'version': version, 'entry_ids': list(entry_ids)}
+
+
+class RecipeBookReorderResultSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    version = serializers.IntegerField()
+    order_version = serializers.IntegerField()
+    entries = serializers.ListField(child=serializers.DictField())
 
 
 class MealPlanSerializer(SpacedModelSerializer, WritableNestedModelSerializer, ValidateRecipeMixin):

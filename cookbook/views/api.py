@@ -72,6 +72,8 @@ from cookbook.helper import recipe_url_import as helper
 from cookbook.helper.HelperFunctions import str2bool, safe_request
 from cookbook.helper.ai_helper import can_perform_ai_request, AiCallbackHandler, build_ai_request, strip_json_fences
 from cookbook.helper.batch_edit_helper import add_to_relation, remove_from_relation, remove_all_from_relation, set_relation
+from cookbook.helper.book_ordering import (BookReorderConflict, BookReorderError, reorder_book_entries,
+                                            user_can_edit_book)
 from cookbook.helper.image_processing import handle_image
 from cookbook.helper.ingredient_parser import IngredientParser
 from cookbook.helper.open_data_importer import OpenDataImporter
@@ -106,7 +108,8 @@ from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, Au
                                  ImportLogSerializer, IngredientSerializer, IngredientSimpleSerializer,
                                  InviteLinkSerializer, KeywordSerializer, MealPlanSerializer, MealTypeSerializer,
                                  PropertySerializer, PropertyTypeSerializer,
-                                 RecipeBookEntrySerializer, RecipeBookSerializer, RecipeExportSerializer,
+                                 RecipeBookEntrySerializer, RecipeBookSerializer, RecipeBookReorderSerializer,
+                                 RecipeBookReorderResultSerializer, RecipeExportSerializer,
                                  RecipeFlatSerializer, RecipeFromSourceSerializer, RecipeImageSerializer,
                                  RecipeOverviewSerializer, RecipeSerializer, RecipeShoppingUpdateSerializer,
                                  RecipeSimpleSerializer, ShoppingListEntryBulkSerializer,
@@ -1443,6 +1446,71 @@ class RecipeBookViewSet(LoggingMixin, StandardFilterModelViewSet, DeleteRelation
             space=self.request.space).distinct().order_by(*ordering)
         return super().get_queryset()
 
+    @extend_schema(
+        request=RecipeBookReorderSerializer,
+        responses={200: RecipeBookReorderResultSerializer, 400: OpenApiTypes.OBJECT, 403: OpenApiTypes.OBJECT,
+                   404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT},
+        description=('Atomically replace the complete manual entry order of a recipe book. '
+                     'The payload must list every currently sortable RecipeBookEntry id of the book exactly once '
+                     'in the desired order and echo the current book `version`. Cross-book ids, duplicate ids and '
+                     'stale versions are rejected without any partial write. Only the book owner, shared members '
+                     'and superusers may reorder.'),
+    )
+    @decorators.action(detail=True, methods=['post'], url_path='reorder', url_name='reorder')
+    def reorder(self, request, pk=None):
+        return _handle_book_reorder(request, pk=pk)
+
+    @extend_schema(
+        request=RecipeBookReorderSerializer,
+        responses={200: RecipeBookReorderResultSerializer, 400: OpenApiTypes.OBJECT, 403: OpenApiTypes.OBJECT,
+                   404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT},
+        description=('List-level alias for whole-book reorder: POST /api/recipe-book/reorder/ '
+                     'with {"book": <book id>, "version": <book version>, "entries": [<entry ids in order>]}.'),
+    )
+    @decorators.action(detail=False, methods=['post'], url_path='reorder', url_name='reorder-list')
+    def reorder_list(self, request):
+        book_id = request.data.get('book') if isinstance(request.data, dict) else None
+        if book_id is None and isinstance(request.data, dict):
+            book_id = request.data.get('book_id', request.data.get('bookId'))
+        if book_id is None:
+            return Response({'detail': _('The "book" id is required.')}, status=status.HTTP_400_BAD_REQUEST)
+        book = get_object_or_404(RecipeBook, pk=book_id, space=request.space)
+        return _handle_book_reorder(request, book=book)
+
+
+def _handle_book_reorder(request, pk=None, book=None):
+    """Shared implementation for the book-scoped and entry-scoped reorder routes."""
+    if book is None:
+        book = get_object_or_404(RecipeBook, pk=pk, space=request.space)
+
+    if not user_can_edit_book(request.user, book):
+        raise PermissionDenied(_('You do not have permission to reorder entries of this recipe book.'))
+
+    serializer = RecipeBookReorderSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    payload = serializer.validated_data
+
+    try:
+        new_version, ordered_entries = reorder_book_entries(book, payload['version'], payload['entry_ids'])
+    except BookReorderConflict as exc:
+        current_version = RecipeBook.objects.filter(pk=book.pk).values_list('version', flat=True).first()
+        return Response(
+            {'detail': str(exc), 'code': 'version_conflict', 'current_version': current_version},
+            status=status.HTTP_409_CONFLICT,
+        )
+    except BookReorderError as exc:
+        return Response({'detail': str(exc), 'code': 'invalid_order'}, status=status.HTTP_400_BAD_REQUEST)
+
+    return Response(
+        {
+            'id': book.id,
+            'version': new_version,
+            'order_version': new_version,
+            'entries': [{'id': entry_id, 'order': position} for entry_id, position in ordered_entries],
+        },
+        status=status.HTTP_200_OK,
+    )
+
 
 @extend_schema_view(list=extend_schema(parameters=[
     OpenApiParameter(name='recipe', description='id of recipe - only return books for that recipe', type=int),
@@ -1467,6 +1535,23 @@ class RecipeBookEntryViewSet(LoggingMixin, viewsets.ModelViewSet):
         if book_id is not None:
             queryset = queryset.filter(book__pk=book_id)
         return queryset
+
+    @extend_schema(
+        request=RecipeBookReorderSerializer,
+        responses={200: RecipeBookReorderResultSerializer, 400: OpenApiTypes.OBJECT, 403: OpenApiTypes.OBJECT,
+                   404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT},
+        description=('Alternative entry-scoped whole-book reorder route: POST /api/recipe-book-entry/reorder/ '
+                     'with {"book": <book id>, "version": <book version>, "entries": [<entry ids in order>]}.'),
+    )
+    @decorators.action(detail=False, methods=['post'], url_path='reorder', url_name='reorder')
+    def reorder(self, request):
+        book_id = request.data.get('book') if isinstance(request.data, dict) else None
+        if book_id is None and isinstance(request.data, dict):
+            book_id = request.data.get('book_id', request.data.get('bookId'))
+        if book_id is None:
+            return Response({'detail': _('The "book" id is required.')}, status=status.HTTP_400_BAD_REQUEST)
+        book = get_object_or_404(RecipeBook, pk=book_id, space=request.space)
+        return _handle_book_reorder(request, book=book)
 
 
 class CalendarRenderer(BaseRenderer):
