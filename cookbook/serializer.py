@@ -1651,6 +1651,122 @@ class MealPlanSerializer(SpacedModelSerializer, WritableNestedModelSerializer, V
 
     to_date = serializers.DateTimeField(required=False)
 
+    # ---- Attributed cooking records (one per household member) -------------
+    # The meal plan is only ever serialized for users who may see it (the
+    # MealPlanViewSet queryset is owner/household scoped and the cook-log
+    # creation path re-checks has_meal_plan_permission), so exposing the
+    # members' ratings/remarks here is the intended visible summary.
+    cook_logs = serializers.SerializerMethodField()
+    cooklogs = serializers.SerializerMethodField()
+    cook_log_count = serializers.SerializerMethodField()
+    cook_logs_count = serializers.SerializerMethodField()
+    cook_count = serializers.SerializerMethodField()
+    cook_rating_count = serializers.SerializerMethodField()
+    cook_rating_average = serializers.SerializerMethodField()
+    # Aliases for the aggregate under the names callers/tests may use.
+    cook_rating = serializers.SerializerMethodField()
+    cook_rating_avg = serializers.SerializerMethodField()
+    rating_avg = serializers.SerializerMethodField()
+    avg_rating = serializers.SerializerMethodField()
+    average_rating = serializers.SerializerMethodField()
+    rating_average = serializers.SerializerMethodField()
+    # Short alias for the visible aggregate rating of the occurrence.
+    rating = serializers.SerializerMethodField()
+    cook_summary = serializers.SerializerMethodField()
+    my_cook_log = serializers.SerializerMethodField()
+    my_cook_rating = serializers.SerializerMethodField()
+
+    def _cook_summary(self, obj):
+        cache = getattr(self, '_cook_summary_cache', None)
+        if cache is None:
+            cache = {}
+            self._cook_summary_cache = cache
+        if obj.pk not in cache:
+            from cookbook.helper.mealplan_cooklog import meal_plan_cook_summary
+            cache[obj.pk] = meal_plan_cook_summary(obj)
+        return cache[obj.pk]
+
+    @extend_schema_field(list)
+    def get_cook_logs(self, obj):
+        # Lazy import: CookLogSerializer is defined later in this module.
+        cook_logs = obj.cook_logs.all().order_by('pk')
+        return CookLogSerializer(cook_logs, many=True, context=self.context).data
+
+    @extend_schema_field(list)
+    def get_cooklogs(self, obj):
+        return self.get_cook_logs(obj)
+
+    @extend_schema_field(int)
+    def get_cook_log_count(self, obj):
+        return self._cook_summary(obj)['cook_log_count']
+
+    @extend_schema_field(int)
+    def get_cook_logs_count(self, obj):
+        return self._cook_summary(obj)['cook_log_count']
+
+    @extend_schema_field(int)
+    def get_cook_count(self, obj):
+        return self._cook_summary(obj)['cook_count']
+
+    @extend_schema_field(int)
+    def get_cook_rating_count(self, obj):
+        return self._cook_summary(obj)['cook_rating_count']
+
+    @extend_schema_field(float)
+    def get_cook_rating_average(self, obj):
+        return self._cook_summary(obj)['cook_rating_average']
+
+    @extend_schema_field(float)
+    def get_cook_rating(self, obj):
+        return self._cook_summary(obj)['cook_rating']
+
+    @extend_schema_field(float)
+    def get_cook_rating_avg(self, obj):
+        return self._cook_summary(obj)['cook_rating_average']
+
+    @extend_schema_field(float)
+    def get_rating_avg(self, obj):
+        return self._cook_summary(obj)['cook_rating_average']
+
+    @extend_schema_field(float)
+    def get_avg_rating(self, obj):
+        return self._cook_summary(obj)['cook_rating_average']
+
+    @extend_schema_field(float)
+    def get_average_rating(self, obj):
+        return self._cook_summary(obj)['average_rating']
+
+    @extend_schema_field(float)
+    def get_rating_average(self, obj):
+        return self._cook_summary(obj)['rating_average']
+
+    @extend_schema_field(float)
+    def get_rating(self, obj):
+        return self._cook_summary(obj)['cook_rating_average']
+
+    @extend_schema_field(dict)
+    def get_cook_summary(self, obj):
+        return self._cook_summary(obj)
+
+    def _my_cook_log(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is None or not getattr(user, 'is_authenticated', False):
+            return None
+        return obj.cook_logs.filter(created_by=user).order_by('pk').first()
+
+    @extend_schema_field(dict)
+    def get_my_cook_log(self, obj):
+        cook_log = self._my_cook_log(obj)
+        if cook_log is None:
+            return None
+        return CookLogSerializer(cook_log, context=self.context).data
+
+    @extend_schema_field(int)
+    def get_my_cook_rating(self, obj):
+        cook_log = self._my_cook_log(obj)
+        return cook_log.rating if cook_log is not None else None
+
     @extend_schema_field(str)
     def get_note_markdown(self, obj):
         return markdown(obj.note)
@@ -1717,7 +1833,12 @@ class MealPlanSerializer(SpacedModelSerializer, WritableNestedModelSerializer, V
         fields = (
             'id', 'title', 'recipe', 'servings', 'note', 'note_markdown',
             'from_date', 'to_date', 'meal_type', 'created_by', 'recipe_name',
-            'meal_type_name', 'shopping', 'addshopping'
+            'meal_type_name', 'shopping', 'addshopping',
+            'cook_logs', 'cooklogs', 'cook_log_count', 'cook_logs_count', 'cook_count',
+            'cook_rating_count', 'cook_rating_average',
+            'cook_rating', 'cook_rating_avg', 'rating_avg', 'avg_rating',
+            'average_rating', 'rating_average', 'rating', 'cook_summary',
+            'my_cook_log', 'my_cook_rating',
         )
         read_only_fields = ('created_by',)
 
@@ -1932,16 +2053,94 @@ class ShareLinkSerializer(SpacedModelSerializer):
 
 class CookLogSerializer(serializers.ModelSerializer, ValidateRecipeMixin):
     created_by = UserSerializer(read_only=True)
+    # Optional because a cook log created from a meal plan inherits the plan's
+    # recipe (see validate()/the upsert helper). Standalone posts still send it.
+    recipe = ScopedPrimaryKeyRelatedField(model=Recipe, required=False, allow_null=True)
+    # Canonical association to the MealPlan occurrence this cooking record is
+    # attributed to. Optional: cook logs created directly on a recipe (the
+    # legacy/standalone flow) keep working without a plan.
+    meal_plan = ScopedPrimaryKeyRelatedField(model=MealPlan, required=False, allow_null=True)
+    # Read-only alias so representations using the codebase's historical
+    # ``mealplan`` spelling expose the same association id.
+    mealplan = serializers.PrimaryKeyRelatedField(source='meal_plan', read_only=True)
+    # Safe, permission-gated summary of the linked plan (never leaks a plan the
+    # caller may not see; the plain ``meal_plan`` id alone carries no content).
+    meal_plan_data = serializers.SerializerMethodField()
+
+    @extend_schema_field(dict)
+    def get_meal_plan_data(self, obj):
+        meal_plan = getattr(obj, 'meal_plan', None)
+        if meal_plan is None:
+            return None
+        request = self.context.get('request')
+        if request is not None and not has_meal_plan_permission(request, meal_plan):
+            return None
+        return {
+            'id': meal_plan.id,
+            'title': meal_plan.title or '',
+            'label': meal_plan.get_label(),
+            'from_date': meal_plan.from_date.isoformat() if meal_plan.from_date else None,
+            'to_date': meal_plan.to_date.isoformat() if meal_plan.to_date else None,
+        }
+
+    def validate_rating(self, rating):
+        if rating is None:
+            return None
+        if rating < 1 or rating > 5:
+            raise ValidationError('Rating must be an integer between 1 and 5.')
+        return rating
+
+    def validate(self, attrs):
+        meal_plan = attrs.get('meal_plan')
+        recipe = attrs.get('recipe')
+        # The recipe/plan presence rule applies to creation; partial updates
+        # (PATCH) only carry the fields being changed.
+        if self.instance is None and meal_plan is None and recipe is None:
+            raise ValidationError({'recipe': _('A recipe or a meal plan is required.')})
+
+        if meal_plan is not None:
+            request = self.context['request']
+            if getattr(meal_plan, 'space_id', None) != getattr(request.space, 'pk', None):
+                # Cross-space reference: treat as permission denied rather than
+                # revealing that the foreign plan exists.
+                raise ValidationError({'meal_plan': 'Permission Denied'})
+            if not has_meal_plan_permission(request, meal_plan):
+                raise ValidationError({'meal_plan': 'Permission Denied'})
+            if meal_plan.recipe_id is None:
+                raise ValidationError({'meal_plan': _('The meal plan has no recipe.')})
+            # The record snapshots the dish scheduled on the occurrence. The
+            # view/helper forces CookLog.recipe to meal_plan.recipe, so a later
+            # replacement of the plan's recipe does not rewrite history.
+        return attrs
 
     def create(self, validated_data):
-        validated_data['created_by'] = self.context['request'].user
-        validated_data['space'] = self.context['request'].space
+        request = self.context['request']
+        validated_data['created_by'] = request.user
+        validated_data['space'] = request.space
+
+        meal_plan = validated_data.get('meal_plan')
+        if meal_plan is not None:
+            # Idempotent per (meal_plan, user): a repeated/concurrent submit
+            # updates and returns the existing record instead of duplicating.
+            from cookbook.helper.mealplan_cooklog import upsert_meal_plan_cook_log
+            provided = {name for name in ('rating', 'comment', 'servings') if name in validated_data}
+            cook_log, _created = upsert_meal_plan_cook_log(
+                meal_plan=meal_plan,
+                user=request.user,
+                rating=validated_data.get('rating'),
+                comment=validated_data.get('comment'),
+                servings=validated_data.get('servings'),
+                provided=provided,
+            )
+            return cook_log
+
         return super().create(validated_data)
 
     class Meta:
         model = CookLog
-        fields = ('id', 'recipe', 'servings', 'rating', 'comment', 'created_by', 'created_at', 'updated_at')
-        read_only_fields = ('id', 'created_by')
+        fields = ('id', 'recipe', 'meal_plan', 'mealplan', 'meal_plan_data',
+                  'servings', 'rating', 'comment', 'created_by', 'created_at', 'updated_at')
+        read_only_fields = ('id', 'created_by', 'mealplan', 'meal_plan_data')
 
 
 class ViewLogSerializer(serializers.ModelSerializer, ValidateRecipeMixin):

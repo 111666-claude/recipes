@@ -378,8 +378,9 @@ admin.site.register(InviteLink, InviteLinkAdmin)
 
 
 class CookLogAdmin(admin.ModelAdmin):
-    list_display = ('recipe', 'created_by', 'created_at', 'rating', 'servings')
-    search_fields = ('recipe__name', 'space__name',)
+    list_display = ('recipe', 'meal_plan', 'created_by', 'created_at', 'rating', 'servings')
+    list_filter = ('rating',)
+    search_fields = ('recipe__name', 'meal_plan__title', 'meal_plan__recipe__name', 'space__name', 'comment')
 
 
 admin.site.register(CookLog, CookLogAdmin)

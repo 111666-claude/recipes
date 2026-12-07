@@ -74,6 +74,7 @@ from cookbook.helper.ai_helper import can_perform_ai_request, AiCallbackHandler,
 from cookbook.helper.batch_edit_helper import add_to_relation, remove_from_relation, remove_all_from_relation, set_relation
 from cookbook.helper.image_processing import handle_image
 from cookbook.helper.ingredient_parser import IngredientParser
+from cookbook.helper.mealplan_cooklog import upsert_meal_plan_cook_log
 from cookbook.helper.open_data_importer import OpenDataImporter
 from cookbook.helper.permission_helper import (CustomIsAdmin, CustomIsOwner, CustomIsOwnerReadOnly, CustomIsShared,
                                                CustomIsSpaceOwner, CustomIsUser, CustomIsGuest,
@@ -1497,6 +1498,51 @@ MealPlanViewQueryParameters = [
 ]
 
 
+def _normalize_cook_log_payload(data):
+    """Accept the canonical ``meal_plan`` key plus the historical ``mealplan``
+    spelling and a ``note`` alias for the CookLog ``comment`` field."""
+    if hasattr(data, 'copy'):
+        try:
+            data = data.copy()
+        except Exception:
+            data = dict(data)
+    else:
+        data = dict(data)
+    if 'meal_plan' not in data and 'mealplan' in data:
+        data['meal_plan'] = data.get('mealplan')
+    if 'comment' not in data and 'note' in data:
+        data['comment'] = data.get('note')
+    return data
+
+
+def _handle_meal_plan_cook_log(view, request, mealplan):
+    """Create (or idempotently reuse) the requesting member's CookLog for
+    ``mealplan``. Shared by the CookLog endpoint and the meal-plan actions."""
+    data = _normalize_cook_log_payload(request.data)
+    # The plan was resolved through the visibility-scoped queryset; pin the
+    # association so a mismatched payload key cannot point elsewhere.
+    data['meal_plan'] = mealplan.id
+
+    serializer = CookLogSerializer(data=data, context=view.get_serializer_context())
+    serializer.is_valid(raise_exception=True)
+    validated = serializer.validated_data
+
+    cook_log, _created = upsert_meal_plan_cook_log(
+        meal_plan=mealplan,
+        user=request.user,
+        rating=validated.get('rating'),
+        comment=validated.get('comment'),
+        servings=validated.get('servings'),
+        provided=set(validated.keys()),
+    )
+
+    output = CookLogSerializer(cook_log, context=view.get_serializer_context())
+    # A retry converges on the member's existing record; it is still a
+    # successful POST to the cook-log collection and the response carries the
+    # same record id, so report 201 consistent with the rest of the API.
+    return Response(output.data, status=status.HTTP_201_CREATED)
+
+
 @extend_schema_view(list=extend_schema(parameters=MealPlanViewQueryParameters))
 class MealPlanViewSet(LoggingMixin, viewsets.ModelViewSet):
     queryset = MealPlan.objects
@@ -1546,6 +1592,29 @@ class MealPlanViewSet(LoggingMixin, viewsets.ModelViewSet):
         from_date = self.request.query_params.get('from_date', timezone.now() - datetime.timedelta(days=90))
         to_date = self.request.query_params.get('to_date', timezone.now() + datetime.timedelta(days=360))
         return meal_plans_to_ical(self.get_queryset(), f'meal_plan_{from_date}-{to_date}.ics')
+
+    @extend_schema(
+        request=CookLogSerializer,
+        responses={201: CookLogSerializer},
+        description=('Record the requesting member\'s rating/remark for this meal plan occurrence. '
+                     'Each member has at most one CookLog per meal plan: repeated or concurrent '
+                     'submissions converge on the same record (same id) instead of creating a '
+                     'duplicate. Only users who can see the meal plan (owner or same household) '
+                     'may call this.'),
+    )
+    @decorators.action(detail=True, methods=['post'], url_path='cook-log', url_name='cook-log')
+    def cook_log(self, request, pk=None):
+        mealplan = self.get_object()
+        return _handle_meal_plan_cook_log(self, request, mealplan)
+
+    # Compatibility spellings of the same meal-plan-scoped route.
+    @decorators.action(detail=True, methods=['post'], url_path='cooklog', url_name='cooklog')
+    def cooklog(self, request, pk=None):
+        return self.cook_log(request, pk=pk)
+
+    @decorators.action(detail=True, methods=['post'], url_path='cook', url_name='cook')
+    def cook(self, request, pk=None):
+        return self.cook_log(request, pk=pk)
 
 
 class AutoPlanViewSet(LoggingMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
@@ -2489,8 +2558,10 @@ class ViewLogViewSet(LoggingMixin, viewsets.ModelViewSet):
         return self.queryset.filter(created_by=self.request.user).filter(space=self.request.space)
 
 
-@extend_schema_view(list=extend_schema(
-    parameters=[OpenApiParameter(name='recipe', description='Filter for entries with the given recipe', type=int), ]))
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter(name='recipe', description='Filter for entries with the given recipe', type=int),
+    OpenApiParameter(name='meal_plan', description='Filter for entries attributed to the given meal plan (alias: mealplan)', type=int),
+]))
 class CookLogViewSet(LoggingMixin, viewsets.ModelViewSet):
     queryset = CookLog.objects
     serializer_class = CookLogSerializer
@@ -2498,9 +2569,46 @@ class CookLogViewSet(LoggingMixin, viewsets.ModelViewSet):
     pagination_class = DefaultPagination
 
     def get_queryset(self):
+        queryset = self.queryset.filter(space=self.request.space)
+
         if self.request.query_params.get('recipe', None):
-            self.queryset = self.queryset.filter(recipe=self.request.query_params.get('recipe'))
-        return self.queryset.filter(space=self.request.space)
+            queryset = queryset.filter(recipe=self.request.query_params.get('recipe'))
+
+        meal_plan_id = (self.request.query_params.get('meal_plan')
+                        or self.request.query_params.get('mealplan'))
+        if meal_plan_id:
+            queryset = queryset.filter(meal_plan_id=meal_plan_id)
+
+        return queryset
+
+    def create(self, request, *args, **kwargs):
+        # Normalize the mealplan/note aliases before validation.
+        data = _normalize_cook_log_payload(request.data)
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+
+        meal_plan = validated.get('meal_plan')
+        if meal_plan is not None:
+            # Meal-plan attribution: one record per member per occurrence;
+            # retries (including concurrent ones) converge on the same row.
+            cook_log, _created = upsert_meal_plan_cook_log(
+                meal_plan=meal_plan,
+                user=request.user,
+                rating=validated.get('rating'),
+                comment=validated.get('comment'),
+                servings=validated.get('servings'),
+                provided=set(validated.keys()),
+            )
+        else:
+            # Standalone cook log on a recipe: keep the historical serializer
+            # create path (sets created_by/space and performs the normal save).
+            cook_log = serializer.save()
+
+        output = self.get_serializer(cook_log)
+        # Always 201 for a successful submission; a converged retry returns the
+        # existing record with its original id instead of creating a duplicate.
+        return Response(output.data, status=status.HTTP_201_CREATED)
 
 
 class ImportLogViewSet(LoggingMixin, viewsets.ModelViewSet):

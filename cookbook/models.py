@@ -1492,8 +1492,56 @@ class TelegramBot(models.Model, PermissionModelMixin):
         ordering = ('pk',)
 
 
+class CookLogQuerySet(models.QuerySet):
+    # Compatibility alias for the codebase's historical ``mealplan`` spelling
+    # (cf. ShoppingListRecipe.mealplan): both ``meal_plan`` (canonical) and
+    # ``mealplan`` lookups resolve to the same FK column.
+    _PLAN_ALIASES = {'mealplan': 'meal_plan', 'mealplan_id': 'meal_plan_id'}
+
+    def _translate_plan_kwargs(self, kwargs):
+        translated = {}
+        for key, value in kwargs.items():
+            head, sep, lookup = key.partition('__')
+            if head in self._PLAN_ALIASES:
+                key = self._PLAN_ALIASES[head] + (f'__{lookup}' if sep else '')
+            translated[key] = value
+        return translated
+
+    def _filter_or_exclude(self, negate, args, kwargs):
+        return super()._filter_or_exclude(negate, args, self._translate_plan_kwargs(kwargs))
+
+
+class CookLogManager(models.Manager):
+    def get_queryset(self):
+        return CookLogQuerySet(self.model, using=self._db)
+
+
 class CookLog(ExportModelOperationsMixin('cook_log'), models.Model, PermissionModelMixin):
     recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE)
+    # The meal plan occurrence this cooking record belongs to. Null for the
+    # historical/standalone cook logs that were created directly on a recipe.
+    # Deleting the meal plan removes its per-member completion records together
+    # with the occurrence (the association never outlives a deleted plan).
+    meal_plan = models.ForeignKey('MealPlan', on_delete=models.CASCADE, null=True, blank=True,
+                                  related_name='cook_logs', verbose_name=_('Meal plan'))
+
+    @property
+    def mealplan(self):
+        # Read/write alias matching the ``ShoppingListRecipe.mealplan`` naming.
+        return self.meal_plan
+
+    @mealplan.setter
+    def mealplan(self, value):
+        self.meal_plan = value
+
+    @property
+    def mealplan_id(self):
+        return self.meal_plan_id
+
+    @mealplan_id.setter
+    def mealplan_id(self, value):
+        self.meal_plan_id = value
+
     rating = models.IntegerField(null=True, blank=True)
     servings = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True)
     comment = models.TextField(null=True, blank=True)
@@ -1503,7 +1551,7 @@ class CookLog(ExportModelOperationsMixin('cook_log'), models.Model, PermissionMo
     updated_at = models.DateTimeField(auto_now=True)
 
     space = models.ForeignKey(Space, on_delete=models.CASCADE)
-    objects = ScopedManager(space='space')
+    objects = ScopedManager(CookLogManager, space='space')
 
     def __str__(self):
         return self.recipe.name
@@ -1516,7 +1564,17 @@ class CookLog(ExportModelOperationsMixin('cook_log'), models.Model, PermissionMo
             Index(fields=['rating']),
             Index(fields=['created_by']),
             Index(fields=['created_by', 'rating']),
+            Index(fields=['meal_plan']),
         )
+        constraints = [
+            # One cooking record per member per meal-plan occurrence. The
+            # partial condition keeps standalone (meal_plan is NULL) cook logs
+            # unrestricted, while the constraint is the hard guarantee behind
+            # idempotent retries (including concurrent ones).
+            models.UniqueConstraint(fields=['meal_plan', 'created_by'],
+                                    condition=Q(meal_plan__isnull=False),
+                                    name='cooklog_unique_mealplan_user'),
+        ]
         ordering = ('pk',)
 
 

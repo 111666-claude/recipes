@@ -406,7 +406,10 @@ def has_recipe_permission(request, recipe):
 def has_meal_plan_permission(request, mealplan):
     household_ids = get_household_user_ids(request.user_space)
 
-    if request.user == mealplan.created_by or mealplan.created_by in household_ids:
+    # household_ids contains user primary keys (see get_household_user_ids),
+    # so compare against the FK's id -- comparing the related User instance to
+    # integer ids would never match and lock out every other household member.
+    if request.user == mealplan.created_by or mealplan.created_by_id in household_ids:
         if mealplan.recipe:
             return has_recipe_permission(request, mealplan.recipe)
         else:
