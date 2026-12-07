@@ -86,12 +86,13 @@ from cookbook.helper.permission_helper import (CustomIsAdmin, CustomIsOwner, Cus
 from cookbook.helper.recipe_search import RecipeSearch
 from cookbook.helper.recipe_url_import import clean_dict, get_from_youtube_scraper, get_images_from_soup
 from cookbook.helper.shopping_helper import RecipeShoppingEditor
+from cookbook.helper import sync_engine
 from cookbook.models import (Automation, BookmarkletImport, ConnectorConfig, CookLog, CustomFilter, ExportLog, Food,
                              FoodInheritField, FoodProperty, ImportLog, Ingredient,
                              InviteLink, Keyword, MealPlan, MealType, Property, PropertyType, Recipe, RecipeBook,
                              RecipeBookEntry, ShareLink, ShoppingListEntry,
                              ShoppingListRecipe, Space, Step, Storage, Supermarket, SupermarketCategory,
-                             SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
+                             SupermarketCategoryRelation, Sync, SyncLog, SyncPreview, Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, RecipeImport, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
                              InventoryLocation, InventoryEntry, InventoryLog, Household
                              )
@@ -115,6 +116,7 @@ from cookbook.serializer import (AccessTokenSerializer, AutomationSerializer, Au
                                  InventoryLocationSerializer, InventoryEntrySerializer, InventoryLogSerializer,
                                  SupermarketCategoryRelationSerializer, SupermarketCategorySerializer,
                                  SupermarketSerializer, SyncLogSerializer, SyncSerializer,
+                                 SyncPreviewSerializer,
                                  UnitConversionSerializer, UnitSerializer, UserFileSerializer, UserPreferenceSerializer,
                                  UserSerializer, UserSpaceSerializer, ViewLogSerializer,
                                  LocalizationSerializer, ServerSettingsSerializer, RecipeFromSourceResponseSerializer, ShoppingListEntryBulkCreateSerializer, FdcQuerySerializer,
@@ -946,6 +948,20 @@ class SyncViewSet(LoggingMixin, viewsets.ModelViewSet, DeleteRelationMixing):
 
         return Response(SyncLogSerializer(sync_log, many=False, context={'request': self.request}).data)
 
+    @extend_schema(responses=SyncPreviewSerializer(many=False),
+                   description='Scan the remote folder and return a queryable diff preview '
+                               '(new / unchanged / updated / conflict) with revision markers.')
+    @decorators.action(detail=True, pagination_class=None, methods=['POST'])
+    def preview(self, request, pk):
+        sync = get_object_or_404(Sync, pk=pk, space=request.space)
+        try:
+            preview = sync_engine.build_preview(sync, request.user)
+        except sync_engine.SyncSourceError as exc:
+            sync_engine._write_sync_log(sync, 'ERROR', f'Diff preview failed: {exc}')
+            return Response({'detail': str(exc), 'code': exc.code}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(SyncPreviewSerializer(preview, many=False, context={'request': request}).data,
+                        status=status.HTTP_201_CREATED)
+
 
 class SyncLogViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
     queryset = SyncLog.objects
@@ -955,6 +971,61 @@ class SyncLogViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         return self.queryset.filter(sync__space=self.request.space)
+
+
+class SyncPreviewViewSet(LoggingMixin, viewsets.ReadOnlyModelViewSet):
+    """Queryable diff previews and the resumable decide/apply workflow."""
+
+    queryset = SyncPreview.objects
+    serializer_class = SyncPreviewSerializer
+    permission_classes = [CustomIsAdmin & CustomTokenHasReadWriteScope]
+    pagination_class = DefaultPagination
+
+    def get_queryset(self):
+        queryset = self.queryset.filter(space=self.request.space).prefetch_related('items')
+        if sync_id := self.request.query_params.get('sync'):
+            queryset = queryset.filter(sync_id=sync_id)
+        if preview_status := self.request.query_params.get('status'):
+            queryset = queryset.filter(status=preview_status)
+        return queryset.order_by('-pk')
+
+    @extend_schema(responses=SyncPreviewSerializer(many=False),
+                   description='Persist user decisions for preview items. '
+                               'Body: {"decisions": [{"item": <id>, "decision": "keep_remote|keep_local|skip"}]} '
+                               'or {"decisions": {"<item_id>": "keep_remote"}}.')
+    @decorators.action(detail=True, pagination_class=None, methods=['POST'])
+    def decide(self, request, pk):
+        preview = self.get_object()
+        payload = request.data
+        decisions = payload.get('decisions', payload) if isinstance(payload, dict) else payload
+        try:
+            sync_engine.save_decisions(preview, decisions)
+        except sync_engine.InvalidDecisionError as exc:
+            return Response({'detail': str(exc), 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        preview = sync_engine.refresh_preview(preview)
+        return Response(SyncPreviewSerializer(preview, many=False, context={'request': self.request}).data)
+
+    @extend_schema(responses=SyncPreviewSerializer(many=False),
+                   description='Apply the previewed revisions (or resume an interrupted apply). '
+                               'Conflicts without a decision return 409; a remote revision change '
+                               'since the preview returns 409 and requires a fresh preview.')
+    @decorators.action(detail=True, pagination_class=None, methods=['POST'])
+    def apply(self, request, pk):
+        preview = self.get_object()
+        decisions = request.data.get('decisions') if isinstance(request.data, dict) else None
+        try:
+            preview = sync_engine.apply_preview(preview, request.user, decisions=decisions)
+        except sync_engine.UnresolvedConflictsError as exc:
+            return Response({'detail': str(exc), 'code': exc.code, 'conflicts': exc.conflicts},
+                            status=status.HTTP_409_CONFLICT)
+        except sync_engine.StalePreviewError as exc:
+            return Response({'detail': str(exc), 'code': exc.code, 'stale': exc.stale},
+                            status=status.HTTP_409_CONFLICT)
+        except sync_engine.InvalidDecisionError as exc:
+            return Response({'detail': str(exc), 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        except sync_engine.SyncSourceError as exc:
+            return Response({'detail': str(exc), 'code': exc.code}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(SyncPreviewSerializer(preview, many=False, context={'request': self.request}).data)
 
 
 class RecipeImportViewSet(LoggingMixin, viewsets.ModelViewSet):

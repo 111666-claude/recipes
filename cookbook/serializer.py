@@ -40,7 +40,8 @@ from cookbook.models import (Automation, BookmarkletImport, Comment, CookLog, Cu
                              PropertyType, Recipe, RecipeBook, RecipeBookEntry, RecipeImport,
                              ShareLink, ShoppingListEntry, ShoppingListRecipe, Space,
                              Step, Storage, Supermarket, SupermarketCategory,
-                             SupermarketCategoryRelation, Sync, SyncLog, Unit, UnitConversion,
+                             SupermarketCategoryRelation, Sync, SyncLog, SyncPreview, SyncPreviewItem,
+                             Unit, UnitConversion,
                              UserFile, UserPreference, UserSpace, ViewLog, ConnectorConfig, SearchPreference, SearchFields, AiLog, AiProvider, ShoppingList,
                              InventoryLocation, InventoryEntry, InventoryLog, Household)
 from cookbook.templatetags.custom_tags import markdown
@@ -851,6 +852,60 @@ class SyncLogSerializer(SpacedModelSerializer):
     class Meta:
         model = SyncLog
         fields = ('id', 'sync', 'status', 'msg', 'created_at')
+
+
+class SyncPreviewItemSerializer(serializers.ModelSerializer):
+    """One diff row / apply checkpoint of a sync preview."""
+
+    change_type_display = serializers.CharField(source='get_change_type_display', read_only=True)
+    decision_display = serializers.CharField(source='get_decision_display', read_only=True)
+    apply_state_display = serializers.CharField(source='get_apply_state_display', read_only=True)
+
+    class Meta:
+        model = SyncPreviewItem
+        fields = (
+            'id', 'preview', 'cursor', 'recipe', 'identity', 'file_path', 'name',
+            'remote_revision', 'local_revision', 'size', 'modified',
+            'change_type', 'change_type_display', 'local_dirty',
+            'decision', 'decision_display', 'apply_state', 'apply_state_display',
+            'attempts', 'checksum', 'staged_path', 'error', 'applied_at',
+            'created_at', 'updated_at',
+        )
+        read_only_fields = (
+            'id', 'preview', 'cursor', 'recipe', 'identity', 'file_path', 'name',
+            'remote_revision', 'local_revision', 'size', 'modified',
+            'change_type', 'change_type_display', 'local_dirty',
+            'apply_state', 'apply_state_display', 'attempts', 'checksum', 'staged_path',
+            'error', 'applied_at', 'created_at', 'updated_at',
+        )
+        # ``decision`` is the only field the user may change, through the
+        # dedicated ``decide`` / ``apply`` actions.
+        extra_kwargs = {'decision': {'required': False}}
+
+
+class SyncPreviewSerializer(serializers.ModelSerializer):
+    """Queryable diff preview with its classified items and apply progress."""
+
+    items = SyncPreviewItemSerializer(many=True, read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    sync_detail = SyncSerializer(source='sync', read_only=True)
+
+    class Meta:
+        model = SyncPreview
+        fields = (
+            'id', 'uuid', 'sync', 'sync_detail', 'space', 'created_by',
+            'status', 'status_display', 'error',
+            'count_new', 'count_unchanged', 'count_updated', 'count_conflict',
+            'applied_count', 'failed_count',
+            'created_at', 'updated_at', 'applied_at', 'items',
+        )
+        read_only_fields = (
+            'id', 'uuid', 'sync', 'sync_detail', 'space', 'created_by',
+            'status', 'status_display', 'error',
+            'count_new', 'count_unchanged', 'count_updated', 'count_conflict',
+            'applied_count', 'failed_count',
+            'created_at', 'updated_at', 'applied_at', 'items',
+        )
 
 
 class KeywordLabelSerializer(serializers.ModelSerializer):

@@ -93,6 +93,70 @@ Then enter the path you want to monitor starting at the storage root (e.g. `/Fol
 
 To sync the recipes app with the storage backends press `Sync now` under `username >> External Recipes`
 
+## Versioned diff preview and resumable sync
+
+In addition to the classic "scan folder into discovered recipes" sync, the
+Storage/Sync flow provides a versioned, queryable diff preview that is safe to
+re-run after a dropped connection. Every remote file is identified by its
+stable external identity (Dropbox file id, WebDAV path, or the local cloud
+manifest id) and carries a revision marker (Dropbox `rev`, WebDAV etag, or a
+manifest revision / `mtime+size` fallback).
+
+A preview classifies each file as:
+
+- `new` -- no local recipe or sync cursor for the external identity;
+- `unchanged` -- the previewed revision equals the last applied revision and
+  the local recipe was not edited since;
+- `updated` -- the remote revision moved and the local recipe is untouched, so
+  the remote version can be applied safely;
+- `conflict` -- the remote revision moved **and** the local recipe was edited
+  after the last sync. Conflicts are never auto-resolved: the caller must
+  decide `keep_remote` (accept the new external revision, keeping local recipe
+  metadata) or `keep_local` (leave the local recipe and its revision baseline
+  in place; the decision is remembered so the same revision is not re-flagged).
+
+The workflow is entirely API-driven (the sync endpoints require the `admin`
+group of the active space, like the existing sync configuration):
+
+1. `POST /api/sync/{id}/preview/` scans the remote folder and creates a
+   `SyncPreview` with one `SyncPreviewItem` per file. The response (and
+   `GET /api/sync-preview/{id}/`, `GET /api/sync-preview/?sync={id}`) contains
+   the classification, revision markers and per-item state.
+2. For conflicts, persist decisions with
+   `POST /api/sync-preview/{id}/decide/` and a body of
+   `{"decisions": [{"item": <item_id>, "decision": "keep_remote|keep_local|skip"}]}`
+   (a `{<item_id>: <decision>}` object is also accepted).
+3. `POST /api/sync-preview/{id}/apply/` applies **only the revisions captured
+   in that preview**. It re-checks every revision against the source first;
+   if the cloud changed after the preview the call returns `409` with
+   `code: "preview_revision_stale"` and a fresh preview is required. An
+   unresolved conflict returns `409` with `code:
+   "unresolved_conflicts"` and the conflict items.
+
+Apply is resumable and idempotent. Each item is fetched into a staging area,
+checksum-verified and checkpointed (`fetching` -> `staged`), then published
+inside a single database transaction that creates/updates the recipe, the
+durable `SyncFileState` cursor and the item's `published` state together. A
+connection error marks the current item `failed`, records the error and
+attempt count, leaves already published recipes intact and leaves the
+remaining items `pending`; the preview status becomes `interrupted`. Calling
+`apply` again skips published items, retries failed/staged items and continues
+the rest -- retries never create a second recipe for an external identity
+(identity lookup plus the partial unique constraint
+`recipe_sync_identity_unique` enforce this). A completed apply removes its
+staging directory and writes a `SyncLog` entry.
+
+Space isolation and outbound security are unchanged: all queries are scoped to
+the request space (other-space admins receive 404), the Local provider keeps
+enforcing `LOCAL_STORAGE_PATHS` containment (including manifest paths), and
+the Nextcloud/Dropbox adapters keep using the SSRF-hardened `safe_request`
+manager and the existing provider clients.
+
+The acceptance scenario (a local fake cloud drive with two manifest rounds and
+a simulated mid-transfer disconnect) is reproduced by
+`scripts/verify_sync_resume.py`, which boots a temporary SQLite database, runs
+the real HTTP stack and prints `N/N checks passed`; exit code `0` means success.
+
 ## Discovered Recipes
 
 All files found by the sync can be found under `Manage Data >> Discovered recipes`.

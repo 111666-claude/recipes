@@ -723,6 +723,194 @@ class SyncLog(models.Model, PermissionModelMixin):
         ordering = ('pk',)
 
 
+class SyncFileState(models.Model, PermissionModelMixin):
+    """Durable per-file memory of one :class:`Sync` monitor.
+
+    One row per external file identity (provider file id or stable path).
+    It records the external revision that was actually applied together with
+    the local recipe's ``updated_at`` at that moment. Diff previews use these
+    markers to tell new / unchanged / updated / conflicting files apart and
+    retries use the row as an idempotency ledger.
+    """
+
+    sync = models.ForeignKey(Sync, on_delete=models.CASCADE, related_name='file_states')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    storage = models.ForeignKey(Storage, on_delete=models.PROTECT)
+    identity = models.CharField(max_length=256)
+    file_path = models.CharField(max_length=512, default="", blank=True)
+    name = models.CharField(max_length=128, default="", blank=True)
+    recipe = models.ForeignKey('Recipe', on_delete=models.SET_NULL, null=True, blank=True, related_name='sync_file_states')
+
+    # Revision markers on the external side (etag / Dropbox rev / manifest rev).
+    last_remote_revision = models.CharField(max_length=256, default="", blank=True)
+    synced_revision = models.CharField(max_length=256, default="", blank=True)
+    # Recipe.updated_at captured when synced_revision was published; a later
+    # change means the local version diverged from the synced baseline.
+    synced_local_updated_at = models.DateTimeField(null=True, blank=True)
+    # Revision the user explicitly chose to keep the local version over.
+    resolved_remote_revision = models.CharField(max_length=256, default="", blank=True)
+
+    last_status = models.CharField(max_length=32, default="", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ScopedManager(space='space')
+
+    def __str__(self):
+        return f"{self.sync_id}:{self.identity}@{self.synced_revision}"
+
+    class Meta:
+        ordering = ('pk',)
+        constraints = [
+            models.UniqueConstraint(fields=['sync', 'identity'], name='sfs_sync_identity_uniq'),
+        ]
+        indexes = [
+            Index(fields=['space', 'storage', 'identity'], name='sfs_space_storage_idx'),
+        ]
+
+
+class SyncPreview(models.Model, PermissionModelMixin):
+    """A queryable, immutable-ish diff preview for one :class:`Sync` run.
+
+    The preview snapshots the remote manifest (identity + revision per file)
+    and the classification against local state. Applying a preview only ever
+    touches the snapshotted revisions; each item carries its own checkpoint
+    state so an interrupted transfer can be resumed without duplicating
+    recipes.
+    """
+
+    READY = 'READY'
+    APPLYING = 'APPLYING'
+    COMPLETED = 'COMPLETED'
+    INTERRUPTED = 'INTERRUPTED'
+    FAILED = 'FAILED'
+    STATUS_CHOICES = (
+        (READY, 'Ready'),
+        (APPLYING, 'Applying'),
+        (COMPLETED, 'Completed'),
+        (INTERRUPTED, 'Interrupted'),
+        (FAILED, 'Failed'),
+    )
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    sync = models.ForeignKey(Sync, on_delete=models.CASCADE, related_name='previews')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    created_by = models.ForeignKey(User, on_delete=models.PROTECT)
+
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=READY)
+    error = models.TextField(default="", blank=True)
+
+    # Classification counts captured when the preview was built.
+    count_new = models.PositiveIntegerField(default=0)
+    count_unchanged = models.PositiveIntegerField(default=0)
+    count_updated = models.PositiveIntegerField(default=0)
+    count_conflict = models.PositiveIntegerField(default=0)
+    # Apply progress counters.
+    applied_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    objects = ScopedManager(space='space')
+
+    def __str__(self):
+        return f"SyncPreview {self.uuid} ({self.status})"
+
+    class Meta:
+        ordering = ('-pk',)
+        indexes = [
+            Index(fields=['sync', 'status'], name='sp_sync_status_idx'),
+            Index(fields=['space', 'status'], name='sp_space_status_idx'),
+        ]
+
+
+class SyncPreviewItem(models.Model, PermissionModelMixin):
+    """One remote file in a :class:`SyncPreview` plus its apply checkpoint."""
+
+    NEW = 'new'
+    UNCHANGED = 'unchanged'
+    UPDATED = 'updated'
+    CONFLICT = 'conflict'
+    CHANGE_CHOICES = (
+        (NEW, 'New'),
+        (UNCHANGED, 'Unchanged'),
+        (UPDATED, 'Remote updated'),
+        (CONFLICT, 'Conflict'),
+    )
+
+    DECISION_PENDING = 'pending'
+    DECISION_REMOTE = 'keep_remote'
+    DECISION_LOCAL = 'keep_local'
+    DECISION_SKIP = 'skip'
+    DECISION_CHOICES = (
+        (DECISION_PENDING, 'Pending'),
+        (DECISION_REMOTE, 'Keep remote version'),
+        (DECISION_LOCAL, 'Keep local version'),
+        (DECISION_SKIP, 'Skip'),
+    )
+
+    STATE_PENDING = 'pending'
+    STATE_FETCHING = 'fetching'
+    STATE_STAGED = 'staged'
+    STATE_PUBLISHED = 'published'
+    STATE_SKIPPED = 'skipped'
+    STATE_FAILED = 'failed'
+    STATE_CHOICES = (
+        (STATE_PENDING, 'Pending'),
+        (STATE_FETCHING, 'Fetching'),
+        (STATE_STAGED, 'Staged'),
+        (STATE_PUBLISHED, 'Published'),
+        (STATE_SKIPPED, 'Skipped'),
+        (STATE_FAILED, 'Failed'),
+    )
+
+    preview = models.ForeignKey(SyncPreview, on_delete=models.CASCADE, related_name='items')
+    space = models.ForeignKey(Space, on_delete=models.CASCADE)
+    cursor = models.ForeignKey(SyncFileState, on_delete=models.SET_NULL, null=True, blank=True, related_name='preview_items')
+    recipe = models.ForeignKey('Recipe', on_delete=models.SET_NULL, null=True, blank=True, related_name='sync_preview_items')
+
+    # Snapshot of the remote file identity and revision markers.
+    identity = models.CharField(max_length=256)
+    file_path = models.CharField(max_length=512, default="", blank=True)
+    name = models.CharField(max_length=128, default="", blank=True)
+    remote_revision = models.CharField(max_length=256, default="", blank=True)
+    local_revision = models.CharField(max_length=256, default="", blank=True)
+    size = models.BigIntegerField(null=True, blank=True)
+    modified = models.CharField(max_length=64, default="", blank=True)
+
+    change_type = models.CharField(max_length=16, choices=CHANGE_CHOICES, default=NEW)
+    local_dirty = models.BooleanField(default=False)
+
+    # User decision and resumable apply state.
+    decision = models.CharField(max_length=16, choices=DECISION_CHOICES, default=DECISION_PENDING)
+    apply_state = models.CharField(max_length=16, choices=STATE_CHOICES, default=STATE_PENDING)
+    attempts = models.PositiveIntegerField(default=0)
+    checksum = models.CharField(max_length=64, default="", blank=True)
+    staged_path = models.CharField(max_length=512, default="", blank=True)
+    error = models.TextField(default="", blank=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ScopedManager(space='space')
+
+    def __str__(self):
+        return f"{self.change_type}:{self.identity} [{self.apply_state}/{self.decision}]"
+
+    class Meta:
+        ordering = ('pk',)
+        constraints = [
+            models.UniqueConstraint(fields=['preview', 'identity'], name='spi_preview_identity_uniq'),
+        ]
+        indexes = [
+            Index(fields=['preview', 'apply_state'], name='spi_preview_state_idx'),
+            Index(fields=['space', 'change_type'], name='spi_space_change_idx'),
+        ]
+
+
 class Keyword(ExportModelOperationsMixin('keyword'), TreeModel, PermissionModelMixin):
     if SORT_TREE_BY_NAME:
         node_order_by = ['name']
@@ -1097,6 +1285,11 @@ class Recipe(ExportModelOperationsMixin('recipe'), models.Model, PermissionModel
     storage = models.ForeignKey(Storage, on_delete=models.PROTECT, blank=True, null=True)
     file_uid = models.CharField(max_length=256, default="", blank=True)
     file_path = models.CharField(max_length=512, default="", blank=True)
+    # Revision marker of the external file this recipe was last synced from
+    # (WebDAV etag / Dropbox rev / cloud-manifest revision). Empty for
+    # recipes that never went through the storage sync flow.
+    synced_file_revision = models.CharField(max_length=256, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
     link = models.CharField(max_length=512, null=True, blank=True)
     cors_link = models.CharField(max_length=1024, null=True, blank=True)
     keywords = models.ManyToManyField(Keyword, blank=True)
@@ -1146,6 +1339,16 @@ class Recipe(ExportModelOperationsMixin('recipe'), models.Model, PermissionModel
             Index(fields=['id']),
             Index(fields=['name']),
         )
+        constraints = [
+            # The storage sync identifies external files by (storage, file_uid).
+            # The partial condition leaves manually created recipes (empty
+            # file_uid) untouched and makes retries idempotent at DB level.
+            models.UniqueConstraint(
+                fields=['space', 'storage', 'file_uid'],
+                condition=Q(file_uid__gt=''),
+                name='recipe_sync_identity_unique',
+            ),
+        ]
         ordering = ('name',)
 
 
